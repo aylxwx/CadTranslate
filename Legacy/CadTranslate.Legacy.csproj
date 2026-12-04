@@ -1,0 +1,64 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- 面向 AutoCAD 2018–2024（R22.0–R24.3）：
+         1. 目标框架使用 net462，使 System.Net.Http 绑定到系统 GAC 内置的 4.0.0.0（避免 net48 产生 4.2.0.0 引用在 AutoCAD 2018 下缺少重定向而报 FileNotFoundException），
+            同时兼容尚未升级到 .NET 4.8 的 Win7/旧版 Win10 AutoCAD 2018 机器；
+         2. 编入官方 AutoCAD 2018（22.0.0.0）引用程序集，确保不会误调用 2019+ 新增 API，并天然向前兼容 AutoCAD 2018–2024。 -->
+    <TargetFramework>net462</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>CadTranslate</AssemblyName>
+    <RootNamespace>CadTranslate</RootNamespace>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>同圆CAD翻译助手</Product>
+    <Company>同圆设计</Company>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <LangVersion>latest</LangVersion>
+    <DefineConstants>$(DefineConstants);LEGACY_AUTOCAD</DefineConstants>
+    <AutoCAD2018InstallDir Condition="'$(AutoCAD2018InstallDir)' == ''">C:\Program Files\Autodesk\AutoCAD 2018</AutoCAD2018InstallDir>
+    <!-- AutoCAD.NET 22.0.0 在 NuGet 包内以 net46 目录分发，在 net462 下正常兼容 -->
+    <NoWarn>$(NoWarn);NU1701</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net462" Version="1.0.3" PrivateAssets="all" />
+    <PackageReference Include="System.Text.Json" Version="8.0.5" />
+  </ItemGroup>
+
+  <!-- 优先使用本地 AutoCAD 2018 目录；未安装本地 AutoCAD 2018 时自动使用官方 Autodesk AutoCAD.NET 22.0.0 引用包（仅编译期引用，绝不复制到输出目录） -->
+  <ItemGroup Condition="Exists('$(AutoCAD2018InstallDir)\acmgd.dll')">
+    <Reference Include="AcMgd"><HintPath>$(AutoCAD2018InstallDir)\acmgd.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="AcDbMgd"><HintPath>$(AutoCAD2018InstallDir)\acdbmgd.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="AcCoreMgd"><HintPath>$(AutoCAD2018InstallDir)\accoremgd.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="AdWindows"><HintPath>$(AutoCAD2018InstallDir)\AdWindows.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="AcWindows"><HintPath>$(AutoCAD2018InstallDir)\AcWindows.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+  <ItemGroup Condition="!Exists('$(AutoCAD2018InstallDir)\acmgd.dll')">
+    <PackageReference Include="AutoCAD.NET" Version="22.0.0" ExcludeAssets="runtime" PrivateAssets="all" />
+    <PackageReference Include="AutoCAD.NET.Core" Version="22.0.0" ExcludeAssets="runtime" PrivateAssets="all" />
+    <PackageReference Include="AutoCAD.NET.Model" Version="22.0.0" ExcludeAssets="runtime" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Net.Http" />
+    <Reference Include="System.IO.Compression" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\src\**\*.cs" Link="src\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="LegacyCompatibility.cs" />
+    <Compile Include="LegacyDependencyResolver.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\Resources\glossary.default.json" LogicalName="CadTranslate.glossary.default.json" />
+    <None Include="..\Resources\settings.template.json" Link="settings.template.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Resources\glossary.sample.json" Link="glossary.sample.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Resources\glossary.default.json" Link="glossary.default.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

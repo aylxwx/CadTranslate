@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <IsPackable>false</IsPackable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\src\GlobalUsings.cs" Link="src\GlobalUsings.cs" />
+    <Compile Include="..\..\src\AppVersionInfo.cs" Link="src\AppVersionInfo.cs" />
+    <Compile Include="..\..\src\Models.cs" Link="src\Models.cs" />
+    <Compile Include="..\..\src\Configuration.cs" Link="src\Configuration.cs" />
+    <Compile Include="..\..\src\ApiKeyStore.cs" Link="src\ApiKeyStore.cs" />
+    <Compile Include="..\..\src\AuditLogger.cs" Link="src\AuditLogger.cs" />
+    <Compile Include="..\..\src\RuntimeCompatibility.cs" Link="src\RuntimeCompatibility.cs" />
+    <Compile Include="..\..\src\MTextFormatProtector.cs" Link="src\MTextFormatProtector.cs" />
+    <Compile Include="..\..\src\CadTextFilter.cs" Link="src\CadTextFilter.cs" />
+    <Compile Include="..\..\src\DrawingStandardProfiles.cs" Link="src\DrawingStandardProfiles.cs" />
+    <Compile Include="..\..\src\DrawingStandardFormatter.cs" Link="src\DrawingStandardFormatter.cs" />
+    <Compile Include="..\..\src\GlossaryService.cs" Link="src\GlossaryService.cs" />
+    <Compile Include="..\..\src\ParagraphTaskBuilder.cs" Link="src\ParagraphTaskBuilder.cs" />
+    <Compile Include="..\..\src\ParagraphMerger.cs" Link="src\ParagraphMerger.cs" />
+    <Compile Include="..\..\src\TranslationPlanner.cs" Link="src\TranslationPlanner.cs" />
+    <Compile Include="..\..\src\TranslationProvider.cs" Link="src\TranslationProvider.cs" />
+    <Compile Include="..\..\src\OpenAiCompatibleTranslationProvider.cs" Link="src\OpenAiCompatibleTranslationProvider.cs" />
+    <Compile Include="..\..\src\TranslationHistoryService.cs" Link="src\TranslationHistoryService.cs" />
+    <Compile Include="..\..\src\ExcelXlsxExporter.cs" Link="src\ExcelXlsxExporter.cs" />
+    <Compile Include="..\..\src\ExcelXlsxReader.cs" Link="src\ExcelXlsxReader.cs" />
+    <Compile Include="..\..\src\TranslationMemoryService.cs" Link="src\TranslationMemoryService.cs" />
+    <Compile Include="..\..\src\PseudoTableCellDetector.cs" Link="src\PseudoTableCellDetector.cs" />
+    <Compile Include="..\..\src\BilingualLayerNaming.cs" Link="src\BilingualLayerNaming.cs" />
+    <Compile Include="..\..\src\DrawingQaAnalyzer.cs" Link="src\DrawingQaAnalyzer.cs" />
+    <Compile Include="..\..\src\TextStyleAdjustCalculator.cs" Link="src\TextStyleAdjustCalculator.cs" />
+    <Compile Include="..\..\Installer\EnvironmentChecker.cs" Link="Installer\EnvironmentChecker.cs" />
+    <Compile Include="*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\Resources\glossary.default.json" LogicalName="CadTranslate.glossary.default.json" />
+    <None Include="..\..\Resources\glossary.default.json" Link="glossary.default.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

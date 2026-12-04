@@ -1,0 +1,47 @@
+{
+  "provider": {
+    "type": "openai-compatible",
+    "endpoint": "https://api.openai.com/v1/chat/completions",
+    "model": "gpt-4o-mini",
+    "apiKeyEnvironmentVariable": "CAD_TRANSLATE_API_KEY",
+    "sourceLanguage": "zh",
+    "targetLanguage": "en",
+    "timeoutSeconds": 120,
+    "temperature": 0
+  },
+  "translation": {
+    "batchSize": 12,
+    "maxRetries": 3,
+    "retryBaseDelayMs": 500,
+    "maxConcurrentRequests": 4,
+    "useGlossaryConstraints": true,
+    "glossaryMode": "prompt-hints",
+    "useExactGlossaryFastPath": true,
+    "mergeBrokenLinesInNormalMode": true,
+    "discipline": "general",
+    "outputMode": "replace",
+    "skipNonTranslatableCodes": true,
+    "includeMLeaders": true,
+    "includeBlockAttributes": true,
+    "includeDimensions": true,
+    "showProgressWindow": true,
+    "previewBeforeApply": false
+  },
+  "layout": {
+    "enableNormalTextAutoFit": true,
+    "mTextMinimumScale": 0.72,
+    "dbTextMinimumScale": 0.65,
+    "dbTextMinimumWidthFactorScale": 0.68,
+    "enableCollisionDetection": true,
+    "requirePreviewForLayoutChanges": false,
+    "tableMinimumTextScale": 0.65,
+    "tableAllowExpansion": true,
+    "tableMaxColumnExpansionRatio": 1.35,
+    "tableMaxRowExpansionRatio": 2.0
+  },
+  "privacy": {
+    "allowOnlineTranslation": false,
+    "storeTextContentInLog": false
+  },
+  "glossaryPath": "%AppData%\\CadTranslate\\glossary.json"
+}

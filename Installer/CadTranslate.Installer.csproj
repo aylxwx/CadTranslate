@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- 安装向导自身仅依赖 .NET Framework 4.5（Win8/Win10/Win11 及 AutoCAD 2018 宿主机均已自带），
+         确保即使目标机器尚未安装 .NET Framework 4.6.2+/4.8 或 .NET 8，安装向导仍能正常打开并引导用户从微软官方下载缺失组件。 -->
+    <TargetFramework>net45</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>TongYuan-CAD-Translate-Setup-1.0.0</AssemblyName>
+    <RootNamespace>CadTranslate.Installer</RootNamespace>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>同圆CAD翻译助手 安装程序</Product>
+    <Company>同圆设计</Company>
+    <FileDescription>同圆CAD翻译助手 V1.0.0 安装程序 (AutoCAD 2018-2026)</FileDescription>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <BundleZipPath Condition="'$(BundleZipPath)' == ''">$(MSBuildProjectDirectory)\obj\CadTranslate.bundle.zip</BundleZipPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net45" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(BundleZipPath)')">
+    <EmbeddedResource Include="$(BundleZipPath)" LogicalName="CadTranslate.bundle.zip" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,20 @@
+[
+  {
+    "source": "设备编号",
+    "target": "Equipment Number",
+    "priority": 100,
+    "enabled": true
+  },
+  {
+    "source": "控制柜",
+    "target": "Control Cabinet",
+    "priority": 90,
+    "enabled": true
+  },
+  {
+    "source": "建筑平面图",
+    "target": "Architectural Floor Plan",
+    "priority": 100,
+    "enabled": true
+  }
+]
