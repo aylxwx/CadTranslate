@@ -32,9 +32,14 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
 
     private TranslationMode _mode = TranslationMode.NormalText;
     private GlossaryService.GlossaryMatcher? _glossaryMatcher;
+    private TextPipelineContext? _pipelineContext;
     private string _glossaryMode = GlossaryConstraintModes.PromptHints;
+    private string _sheetContextHint = string.Empty;
+    private Action? _onSessionCompleted;
     private TranslationProgressWindow? _progressWindow;
+    private TranslationPreviewWindow? _activePreviewWindow;
     private DispatcherTimer? _flushTimer;
+    private SemaphoreSlim? _requestGate;
 
     private Document? _document;
     private AppSettings? _settings;
@@ -54,6 +59,7 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
     private bool _hasUnrenderedChanges;
     private bool _flushing;
     private volatile bool _workerCompleted;
+    private volatile bool _awaitingPreviewDecision;
     private volatile bool _ended;
     private volatile bool _cancelled;
     private string? _cancelReason;
@@ -66,12 +72,23 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         _provider = provider;
     }
 
-    public static void Run(Document document, IReadOnlyCollection<ObjectId> ids, TranslationMode mode = TranslationMode.NormalText)
+    public static void Run(
+        Document document,
+        IReadOnlyCollection<ObjectId> ids,
+        TranslationMode mode = TranslationMode.NormalText,
+        Action? onSessionCompleted = null)
     {
+        if (TranslationSessionRegistry.HasActivePreview(document))
+        {
+            document.Editor.WriteMessage($"\n{AppVersionInfo.ProductName}：当前图纸已有尚未确认的「译文校对预览」窗口，请先确认写回或放弃关闭后再发起新翻译。\n");
+            return;
+        }
+
         var settings = AppSettings.Load();
         var coordinator = new TranslationCoordinator(TranslationProviderFactory.Create(settings));
         coordinator._mode = mode;
         coordinator._commandName = mode == TranslationMode.DesignNote ? "CADTRANSLATENOTE" : "CADTRANSLATE";
+        coordinator._onSessionCompleted = onSessionCompleted;
         coordinator.Start(document, ids, settings);
     }
 
@@ -81,6 +98,7 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         _cancelled = true;
         _cancelReason ??= reason;
         try { _cts.Cancel(); } catch { }
+        try { _activePreviewWindow?.SafeCancelClose(); } catch { }
     }
 
     private void Start(Document document, IReadOnlyCollection<ObjectId> ids, AppSettings settings)
@@ -97,6 +115,17 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
             return;
         }
 
+        var isNonAi = ProviderTypes.IsLocalOffline(settings.Provider.Type);
+        if (isNonAi && !LocalOfflineTranslationProvider.IsSupportedLanguagePair(settings.Provider.SourceLanguage, settings.Provider.TargetLanguage))
+        {
+            editor.WriteMessage($"\n{AppVersionInfo.ProductName}：当前处于「非AI翻译 [灰度]」模式，目前支持中英互译，其他语种请在「翻译设置」切回 AI 大模型接口。\n");
+            return;
+        }
+        if (isNonAi && _mode == TranslationMode.DesignNote)
+        {
+            editor.WriteMessage($"\n{AppVersionInfo.ProductName} 提示：当前为「非AI翻译 [灰度]」模式，仅支持词库、记忆库与工程短语，不支持长句设计说明翻译；未完整命中的长句将安全保留原文。\n");
+        }
+
         var extracted = Extract(document.Database, ids, settings, out _penetratedBlockRefIds);
         if (extracted.Count == 0)
         {
@@ -104,6 +133,10 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
             return;
         }
 
+        // 先绑定文档、配置与统一翻译管线上下文（彻底杜绝 BuildTranslationBatches / ProtectContent 中 _settings 为 null 的隐患）
+        _document = document;
+        _settings = settings;
+        _requestId = Guid.NewGuid().ToString("N");
         _glossaryMode = GlossaryConstraintModes.Normalize(settings.Translation.GlossaryMode, settings.Translation.UseGlossaryConstraints);
         var glossaryEnabled = _glossaryMode != GlossaryConstraintModes.Off;
         _glossaryMatcher = _glossaryService.LoadMatcherCached(
@@ -113,6 +146,8 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
             glossaryEnabled,
             settings.Translation.Discipline,
             settings.Translation.DrawingStandard);
+        _pipelineContext = TextPipelineContext.Create(settings, _glossaryMatcher);
+        _sheetContextHint = BuildSheetContextHint(document, extracted, settings);
 
         if (glossaryEnabled && !string.IsNullOrWhiteSpace(GlossaryService.LastLoadWarning))
         {
@@ -122,7 +157,7 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         var skippedUnsupported = extracted.Where(x => x.Status == TranslationItemStatus.Skipped && x.ErrorCode == "UNSUPPORTED_MTEXT").ToList();
         var activeCandidates = extracted.Where(x => x.ErrorCode != "UNSUPPORTED_MTEXT").ToList();
 
-        var batches = BuildTranslationBatches(activeCandidates, settings, out _mergedBlockCount, out var skippedCodesCount);
+        var batches = BuildTranslationBatches(activeCandidates, settings, _pipelineContext, out _mergedBlockCount, out var skippedCodesCount);
 
         if (skippedUnsupported.Count > 0)
         {
@@ -136,14 +171,12 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         if (batches.Count == 0)
         {
             editor.WriteMessage("\n没有需要提交翻译的文字实体。\n");
+            InvokeOnSessionCompletedSafe();
             return;
         }
 
         var pendingEntityCount = batches.Sum(b => b.Units.Sum(u => u.EntityCount));
 
-        _document = document;
-        _settings = settings;
-        _requestId = Guid.NewGuid().ToString("N");
         _totalEntities = extracted.Count;
         _totalBatches = batches.Count;
         _skippedUnsupported = skippedUnsupported.Count;
@@ -167,6 +200,7 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         }
 
         var modeTitle = _mode == TranslationMode.DesignNote ? "设计说明翻译" : "普通文字翻译";
+        if (isNonAi) modeTitle += " · 非AI[灰度]";
         var langLabel = LanguagePairs.FormatShort(settings.Provider.SourceLanguage, settings.Provider.TargetLanguage);
         var disciplineName = EngineeringDisciplines.GetDisplayName(settings.Translation.Discipline);
         var outputLabel = TranslationOutputModes.GetDisplayName(settings.Translation.OutputMode);
@@ -191,29 +225,53 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
             $"\n{AppVersionInfo.ProductName}：共扫描 {_totalEntities} 项（待处理 {pendingEntityCount}，过滤 {skippedCodesCount}，跳过复杂格式 {skippedUnsupported.Count}），已编排 {_totalBatches} 个翻译批次{mergeHint}。" +
             $"\n语言：{langLabel} | 专业：{disciplineName} | 输出：{outputLabel}。{modeDescription}（输入 CADTRANSLATECANCEL 可随时中止）\n");
 
-        _ = Task.Run(() => TranslateOnWorkerAsync(batches, settings, _cts.Token));
+        var workerTask = Task.Run(() => TranslateOnWorkerAsync(batches, settings, _cts.Token));
+        _ = workerTask.ContinueWith(_ =>
+        {
+            try { _cts.Dispose(); } catch { }
+            try { _requestGate?.Dispose(); } catch { }
+        }, TaskScheduler.Default);
+    }
+
+    private static string BuildSheetContextHint(Document document, List<TranslationTaskItem> extracted, AppSettings settings)
+    {
+        var drawingName = Path.GetFileNameWithoutExtension(document.Name ?? string.Empty);
+        var discipline = EngineeringDisciplines.GetDisplayName(settings.Translation.Discipline);
+        var topTitle = extracted
+            .Where(x => x.Status == TranslationItemStatus.Pending && !string.IsNullOrWhiteSpace(x.Snapshot.SourceContent))
+            .OrderByDescending(x => x.Snapshot.TextHeight)
+            .Select(x => MTextFormatProtector.StripForAnalysis(x.Snapshot.SourceContent, x.Snapshot.IsMText).Replace("\n", " ").Trim())
+            .FirstOrDefault(t => t.Length is >= 2 and <= 48);
+
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(drawingName)) parts.Add($"Drawing={drawingName}");
+        if (!string.IsNullOrWhiteSpace(discipline)) parts.Add($"Discipline={discipline}");
+        if (!string.IsNullOrWhiteSpace(topTitle)) parts.Add($"SheetTitle={topTitle}");
+        return parts.Count == 0 ? string.Empty : "SheetContext: " + string.Join("; ", parts);
     }
 
     private List<UnitBatch> BuildTranslationBatches(
         List<TranslationTaskItem> candidates,
         AppSettings settings,
+        TextPipelineContext pipelineCtx,
         out int mergedBlockCount,
         out int skippedNonTranslatableCount)
     {
         mergedBlockCount = 0;
 
         // 空间聚类、整段合并判定、设计说明栏内编号吸收全部交给与 AutoCAD 无关的 TranslationPlanner（已单元测试覆盖）
+        // 非AI翻译 [灰度] 模式下不把离散短标注强行合并成长段，以免降低词库/短语命中率
+        var allowMergeInNormal = !ProviderTypes.IsLocalOffline(settings.Provider.Type) &&
+                                 settings.Translation.MergeBrokenLinesInNormalMode;
         var plan = TranslationPlanner.Plan(
             candidates,
             item => item.Snapshot.ToSpatialInfo(item.Snapshot.SourceContent),
             item => item.Status == TranslationItemStatus.Pending,
             _mode,
-            settings.Translation.MergeBrokenLinesInNormalMode);
+            allowMergeInNormal);
         skippedNonTranslatableCount = plan.SkippedCount;
 
         var maxBatchItems = Math.Max(1, Math.Min(30, settings.Translation.BatchSize));
-        var usePlaceholderLock = _glossaryMode == GlossaryConstraintModes.PlaceholderLock &&
-                                 _glossaryMatcher is not null && !_glossaryMatcher.IsEmpty;
 
         var batches = new List<UnitBatch>();
         var standaloneSingles = new List<TranslationUnit>();
@@ -235,31 +293,41 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
             if (pendingInCluster.Count == 1)
             {
                 var item = pendingInCluster[0];
-                var (protectedText, tokens) = ProtectContent(
+                var prepared = TextTranslationPipeline.Prepare(
                     item.Snapshot.SourceContent,
                     item.Snapshot.IsMText,
                     item.Snapshot.IsDimension,
-                    usePlaceholderLock);
-                standaloneSingles.Add(TranslationUnit.FromSingle(item with { ProtectedText = protectedText, Tokens = tokens }));
+                    pipelineCtx);
+                var combinedTokens = CombineTokens(prepared.FormatTokens, prepared.TermTokens);
+                standaloneSingles.Add(TranslationUnit.FromSingle(
+                    item with { ProtectedText = prepared.FinalProtectedText, Tokens = combinedTokens },
+                    prepared));
                 continue;
             }
 
             var preparedUnits = pendingInCluster.Select(item =>
             {
-                var (protectedText, tokens) = ProtectContent(
+                var prepared = TextTranslationPipeline.Prepare(
                     item.Snapshot.SourceContent,
                     item.Snapshot.IsMText,
                     item.Snapshot.IsDimension,
-                    usePlaceholderLock);
-                return TranslationUnit.FromSingle(item with { ProtectedText = protectedText, Tokens = tokens });
+                    pipelineCtx);
+                var combinedTokens = CombineTokens(prepared.FormatTokens, prepared.TermTokens);
+                return TranslationUnit.FromSingle(
+                    item with { ProtectedText = prepared.FinalProtectedText, Tokens = combinedTokens },
+                    prepared);
             }).ToList();
 
-            var contextText = string.Join("\n", preparedUnits.Select(u => u.ProtectedText));
-            if (contextText.Length > 2800) contextText = contextText.Substring(0, 2800);
+            var chunks = SplitUnitsByBudget(preparedUnits, maxBatchItems, maxChars: 2000);
+            // 仅当同一聚类被迫跨多个批次拆片时才附带 paragraphContext（包括尾片），未拆片时绝不重复发送 2 倍 Token
+            var contextText = chunks.Count > 1
+                ? string.Join("\n", preparedUnits.Select(u => u.ProtectedText))
+                : string.Empty;
+            if (contextText.Length > 2400) contextText = contextText.Substring(0, 2400);
 
-            foreach (var chunk in SplitUnitsByBudget(preparedUnits, maxBatchItems, maxChars: 2000))
+            foreach (var chunk in chunks)
             {
-                batches.Add(new UnitBatch($"B{ordinal++:D4}", chunk, chunk.Count > 1 ? contextText : string.Empty));
+                batches.Add(new UnitBatch($"B{ordinal++:D4}", chunk, contextText));
             }
         }
 
@@ -271,21 +339,16 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         return batches;
     }
 
-    private (string ProtectedText, IReadOnlyDictionary<string, string> Tokens) ProtectContent(
-        string rawContent,
-        bool isMText,
-        bool isDimension,
-        bool usePlaceholderLock)
+    private static IReadOnlyDictionary<string, string> CombineTokens(
+        IReadOnlyDictionary<string, string> formatTokens,
+        IReadOnlyDictionary<string, string> termTokens)
     {
-        var (formatProtected, formatTokens) = MTextFormatProtector.Protect(rawContent, isMText, isDimension);
-        if (!usePlaceholderLock || _glossaryMatcher is null)
-        {
-            return (formatProtected, formatTokens);
-        }
-
-        var (termProtected, termTokens) = _glossaryMatcher.ProtectTerms(formatProtected);
-        var allTokens = formatTokens.Concat(termTokens).ToDictionary(x => x.Key, x => x.Value);
-        return (termProtected, allTokens);
+        if (termTokens.Count == 0) return formatTokens;
+        if (formatTokens.Count == 0) return termTokens;
+        var merged = new Dictionary<string, string>(formatTokens.Count + termTokens.Count, StringComparer.Ordinal);
+        foreach (var p in formatTokens) merged[p.Key] = p.Value;
+        foreach (var p in termTokens) merged[p.Key] = p.Value;
+        return merged;
     }
 
     private static List<IReadOnlyList<TranslationUnit>> SplitUnitsByBudget(
@@ -326,7 +389,8 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         try
         {
             var maxConcurrency = Math.Max(1, Math.Min(8, settings.Translation.MaxConcurrentRequests));
-            using var gate = new SemaphoreSlim(maxConcurrency, maxConcurrency);
+            _requestGate = new SemaphoreSlim(maxConcurrency, maxConcurrency);
+            var gate = _requestGate;
             var tasks = batches.Select(async batch =>
             {
                 if (cancellationToken.IsCancellationRequested) return;
@@ -423,9 +487,15 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
 
             if (_workerCompleted && _completedBatches.IsEmpty)
             {
+                if (_awaitingPreviewDecision)
+                {
+                    return;
+                }
+
                 if (_settings?.Translation.PreviewBeforeApply == true && _previewBuffer.Count > 0)
                 {
                     ShowPreviewAndApply();
+                    return;
                 }
                 EndSession();
             }
@@ -500,9 +570,20 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
                     // 结构化合并块已在翻译阶段完成逐段恢复、双语拼接与大字标题比例保留
                     finalContent = translatedText;
                 }
+                else if (outcome.PreRestoredIds is not null && outcome.PreRestoredIds.Contains(unit.Id))
+                {
+                    var isMTextEntity = unit.IsMergedBlock || (unit.SingleItem?.Snapshot.IsMText ?? false);
+                    var normalizedRestored = DrawingStandardFormatter.Format(
+                        translatedText,
+                        targetLang,
+                        drawingStandard,
+                        usUppercaseStyle,
+                        isMTextEntity);
+                    finalContent = CadTextFilter.FormatOutput(unit.SourceContent, normalizedRestored, unit.SupportsMultiLine, outputMode);
+                }
                 else
                 {
-                    if (!TryRestore(unit.Tokens, translatedText, out var restored, out var restoreError) || restored is null)
+                    if (!TextTranslationPipeline.TryRestoreCombinedTokens(translatedText, unit.Tokens, _glossaryService, out var restored, out var restoreError) || restored is null)
                     {
                         _failed += unit.EntityCount;
                         editor.WriteMessage($"\n[{outcome.BatchId}] {unit.DisplayHandle} 恢复格式/术语失败：{restoreError}");
@@ -693,8 +774,13 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
                 {
                     try
                     {
+                        // 仅将已成功写回的单实体纯文本沉淀进 TM，避免多段 MergedMText 与 MText 控制码污染 20k 记忆库
                         var tmPairs = committedHistory
-                            .Where(h => !string.IsNullOrWhiteSpace(h.SourceContent) && !string.IsNullOrWhiteSpace(h.CurrentTranslatedContent))
+                            .Where(h => !string.Equals(h.Kind, HistoryEntryKinds.MergedMText, StringComparison.OrdinalIgnoreCase) &&
+                                        !string.IsNullOrWhiteSpace(h.SourceContent) &&
+                                        !string.IsNullOrWhiteSpace(h.CurrentTranslatedContent) &&
+                                        MTextFormatProtector.Protect(h.SourceContent, isMText: true).Tokens.Count == 0 &&
+                                        MTextFormatProtector.Protect(h.CurrentTranslatedContent, isMText: true).Tokens.Count == 0)
                             .Select(h => (h.SourceContent, h.CurrentTranslatedContent))
                             .ToList();
                         if (tmPairs.Count > 0)
@@ -890,24 +976,49 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
 
     private void ShowPreviewAndApply()
     {
-        if (!TranslationSessionRegistry.IsDocumentAlive(_document)) return;
+        if (!TranslationSessionRegistry.IsDocumentAlive(_document))
+        {
+            EndSession();
+            return;
+        }
+
         var document = _document!;
+        _awaitingPreviewDecision = true;
+
+        // 翻译已完成，先暂停轮询定时器，交由非模态校对窗口等待用户定位核对与确认
+        try { _flushTimer?.Stop(); } catch { }
+        try { Application.Idle -= OnApplicationIdle; } catch { }
 
         _progressWindow?.SafeClose();
         _progressWindow = null;
 
         var layout = _settings?.Layout ?? new LayoutSettings();
-        var confirmed = TranslationPreviewWindow.ShowDialogWindow(_previewBuffer, _mode, layout, _settings?.Translation.DrawingStandard);
-        if (!confirmed)
+        _activePreviewWindow = TranslationPreviewWindow.ShowModeless(
+            document,
+            _previewBuffer,
+            _mode,
+            layout,
+            _settings?.Translation.DrawingStandard,
+            confirmed => CompletePreviewDecision(document, layout, confirmed));
+    }
+
+    private void CompletePreviewDecision(Document document, LayoutSettings layout, bool confirmed)
+    {
+        _activePreviewWindow = null;
+        _awaitingPreviewDecision = false;
+
+        if (!confirmed || !TranslationSessionRegistry.IsDocumentAlive(document))
         {
-            _cancelReason = "用户在校对预览窗口取消了写回。";
+            _cancelReason ??= "用户在校对预览窗口取消了写回。";
             _cancelled = true;
+            EndSession();
             return;
         }
 
         var selectedRows = _previewBuffer.Where(x => x.Selected && !string.IsNullOrWhiteSpace(x.FinalText)).ToList();
         if (selectedRows.Count == 0)
         {
+            EndSession();
             return;
         }
 
@@ -916,12 +1027,16 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
             selectedRows.Select(r => (r.Unit, r.FinalText, r.ExplicitHeightOverride)).ToList(),
             layout);
 
-        // 用户在校对窗口中手动编辑过的译文自动标记为“人工审定”写入项目翻译记忆库
-        var verifiedRows = selectedRows
-            .Where(r => r.TextManuallyEdited &&
-                        (_settings?.Translation.OutputMode ?? TranslationOutputModes.Replace) is TranslationOutputModes.Replace or TranslationOutputModes.BilingualSeparateLayer)
-            .Select(r => (r.Unit.SourceContent, r.FinalText))
-            .ToList();
+        // 仅当写回至少成功提交时，才把用户在校对窗口中手工编辑过的纯文本沉淀为“人工审定”记忆
+        var verifiedRows = result.AppliedEntities > 0
+            ? selectedRows
+                .Where(r => r.TextManuallyEdited &&
+                            !r.Unit.IsMergedBlock &&
+                            r.Unit.Tokens.Count == 0 &&
+                            (_settings?.Translation.OutputMode ?? TranslationOutputModes.Replace) is TranslationOutputModes.Replace or TranslationOutputModes.BilingualSeparateLayer)
+                .Select(r => (r.Unit.SourceContent, r.FinalText))
+                .ToList()
+            : new List<(string, string)>();
         if (verifiedRows.Count > 0 && _settings is not null)
         {
             try
@@ -940,6 +1055,8 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         {
             document.Editor.WriteMessage($"\n{detail}");
         }
+
+        EndSession();
     }
 
     private void EndSession()
@@ -1002,7 +1119,19 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
             catch { }
         }
 
-        try { _cts.Dispose(); } catch { }
+        // 注意：_cts 的 Dispose 由后台任务延续统一完成，避免取消瞬间提前 Dispose 引发 ObjectDisposedException
+        InvokeOnSessionCompletedSafe();
+    }
+
+    private void InvokeOnSessionCompletedSafe()
+    {
+        var cb = Interlocked.Exchange(ref _onSessionCompleted, null);
+        if (cb is null || _cancelled) return;
+        try
+        {
+            Dispatcher.CurrentDispatcher.BeginInvoke(cb, DispatcherPriority.ApplicationIdle);
+        }
+        catch { }
     }
 
     private async Task<BatchOutcome> TranslateBatchWithFallbackAsync(
@@ -1033,51 +1162,39 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         }
 
         var merged = new Dictionary<string, string>(StringComparer.Ordinal);
+        var preRestoredIds = new HashSet<string>(StringComparer.Ordinal);
         var uncachedUnits = new List<TranslationUnit>();
-        var allowExactFastPath = settings.Translation.UseExactGlossaryFastPath &&
-                                 _glossaryMode != GlossaryConstraintModes.Off &&
-                                 _glossaryMatcher is not null && !_glossaryMatcher.IsEmpty;
-
-        var useTm = settings.Translation.UseTranslationMemory;
-        var srcLang = settings.Provider.SourceLanguage;
-        var dstLang = settings.Provider.TargetLanguage;
-        var drawingStd = settings.Translation.DrawingStandard;
+        var ctx = _pipelineContext ?? TextPipelineContext.Create(settings, _glossaryMatcher);
 
         foreach (var unit in batch.Units)
         {
-            if (_sessionCache.TryGetValue(unit.ProtectedText, out var cached))
+            var prepared = unit.Prepared ?? TextTranslationPipeline.Prepare(
+                unit.SourceContent,
+                unit.SingleItem?.Snapshot.IsMText ?? false,
+                unit.SingleItem?.Snapshot.IsDimension ?? false,
+                ctx);
+
+            // 0-3. 统一本地 0ms 快路径：纯配筋 → 人工审定 TM → 精确专业词库 → 普通 TM（在 PlaceholderLock 之前生效）
+            if (!unit.IsMergedBlock &&
+                TextTranslationPipeline.TryResolveLocalFastPath(prepared, ctx, out var fastRestored, out var hitKind))
+            {
+                merged[unit.Id] = fastRestored;
+                preRestoredIds.Add(unit.Id);
+                if (hitKind is "rebar" or "glossary")
+                {
+                    Interlocked.Add(ref _glossaryFastHits, unit.EntityCount);
+                }
+                else
+                {
+                    Interlocked.Add(ref _cacheHits, unit.EntityCount);
+                }
+                continue;
+            }
+
+            if (_sessionCache.TryGetValue(prepared.CacheKey, out var cached) &&
+                TextTranslationPipeline.TryRestoreCombinedTokens(cached, unit.Tokens, _glossaryService, out _, out _))
             {
                 merged[unit.Id] = cached;
-                Interlocked.Add(ref _cacheHits, unit.EntityCount);
-                continue;
-            }
-
-            // 1. 优先命中人工确认过的项目翻译记忆库（0ms 离线秒出）
-            if (useTm && unit.Tokens.Count == 0 &&
-                TranslationMemoryService.Default.TryLookup(unit.ProtectedText, srcLang, dstLang, drawingStd, out var tmHit, out var tmVerified) &&
-                tmVerified)
-            {
-                _sessionCache[unit.ProtectedText] = tmHit;
-                merged[unit.Id] = tmHit;
-                Interlocked.Add(ref _cacheHits, unit.EntityCount);
-                continue;
-            }
-
-            // 2. 精确词库 0ms 直译
-            if (allowExactFastPath && _glossaryMatcher!.TryExactMatch(unit.ProtectedText, out var directGlossaryHit))
-            {
-                _sessionCache[unit.ProtectedText] = directGlossaryHit;
-                merged[unit.Id] = directGlossaryHit;
-                Interlocked.Add(ref _glossaryFastHits, unit.EntityCount);
-                continue;
-            }
-
-            // 3. 命中普通跨图纸翻译记忆库（0ms 离线复用）
-            if (useTm && unit.Tokens.Count == 0 &&
-                TranslationMemoryService.Default.TryLookup(unit.ProtectedText, srcLang, dstLang, drawingStd, out var autoTmHit, out _))
-            {
-                _sessionCache[unit.ProtectedText] = autoTmHit;
-                merged[unit.Id] = autoTmHit;
                 Interlocked.Add(ref _cacheHits, unit.EntityCount);
                 continue;
             }
@@ -1087,17 +1204,18 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
 
         if (uncachedUnits.Count == 0)
         {
-            return new BatchOutcome(batch.Id, batch.Units, merged, Array.Empty<string>(), null, false);
+            return new BatchOutcome(batch.Id, batch.Units, merged, Array.Empty<string>(), null, false, preRestoredIds);
         }
 
         var uniqueRepresentatives = new List<TranslationUnit>();
         var duplicateGroups = new Dictionary<string, List<TranslationUnit>>(StringComparer.Ordinal);
         foreach (var unit in uncachedUnits)
         {
-            if (!duplicateGroups.TryGetValue(unit.ProtectedText, out var list))
+            var cacheKey = unit.CacheKey;
+            if (!duplicateGroups.TryGetValue(cacheKey, out var list))
             {
                 list = new List<TranslationUnit>();
-                duplicateGroups[unit.ProtectedText] = list;
+                duplicateGroups[cacheKey] = list;
                 uniqueRepresentatives.Add(unit);
             }
             list.Add(unit);
@@ -1109,13 +1227,13 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         {
             var translatedById = await TranslateUnitBatchAsync(deduplicatedBatch, settings, cancellationToken).ConfigureAwait(false);
             DistributeAndCache(uniqueRepresentatives, duplicateGroups, translatedById, merged);
-            return new BatchOutcome(batch.Id, batch.Units, merged, Array.Empty<string>(), null, false);
+            return new BatchOutcome(batch.Id, batch.Units, merged, Array.Empty<string>(), null, false, preRestoredIds);
         }
         catch (OperationCanceledException)
         {
             throw;
         }
-        catch (Exception exception) when (uniqueRepresentatives.Count > 1 && !IsNonRecoverableAuthOrConfigError(exception))
+        catch (Exception exception) when (uniqueRepresentatives.Count > 1 && !ShouldAvoidSplittingBatch(exception))
         {
             var messages = new List<string> { $"批次失败，已自动拆为单项重试：{exception.Message}" };
             foreach (var rep in uniqueRepresentatives)
@@ -1137,20 +1255,14 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
                 }
             }
 
-            return new BatchOutcome(batch.Id, batch.Units, merged, messages, null, false);
+            return new BatchOutcome(batch.Id, batch.Units, merged, messages, null, false, preRestoredIds);
         }
         catch (Exception exception)
         {
-            return new BatchOutcome(batch.Id, batch.Units, merged, Array.Empty<string>(), exception.Message, false);
+            return new BatchOutcome(batch.Id, batch.Units, merged, Array.Empty<string>(), exception.Message, false, preRestoredIds);
         }
     }
 
-    /// <summary>
-    /// 结构化整段翻译引擎：
-    /// 1. 将合并块内的每个逻辑段落（断句已预先无缝拼接）作为独立项放进同一请求的 texts 数组，彻底消除 \P 格式占位符导致的思考模型 token 浪费与丢失风险；
-    /// 2. 自动按 6 段 / 750 字合理切块，单块若仍遇输出上限或截断则递归折半拆小直至全部成功；
-    /// 3. 100% 确定性拼回带 \P 的单个 MText 内容（同时保留大字标题高度比例与双语对照格式）。
-    /// </summary>
     private async Task<string> TranslateMergedBlockStructuredAsync(
         TranslationUnit unit,
         AppSettings settings,
@@ -1160,11 +1272,7 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         var block = unit.MergedBlock!;
         var paragraphs = block.LogicalParagraphs;
         var relHeights = block.ParagraphRelativeHeights;
-        var usePlaceholderLock = _glossaryMode == GlossaryConstraintModes.PlaceholderLock &&
-                                 _glossaryMatcher is not null && !_glossaryMatcher.IsEmpty;
-        var allowExactFastPath = settings.Translation.UseExactGlossaryFastPath &&
-                                 _glossaryMode != GlossaryConstraintModes.Off &&
-                                 _glossaryMatcher is not null && !_glossaryMatcher.IsEmpty;
+        var ctx = _pipelineContext ?? TextPipelineContext.Create(settings, _glossaryMatcher);
 
         var resolvedParagraphs = new string?[paragraphs.Count];
         var toTranslate = new List<PreparedParagraph>();
@@ -1172,50 +1280,36 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         for (var i = 0; i < paragraphs.Count; i++)
         {
             var rawPara = paragraphs[i];
-            if (!CadTextFilter.NeedsTranslation(rawPara, isMText: true, settings.Provider.SourceLanguage, settings.Translation.SkipNonTranslatableCodes))
+            if (!CadTextFilter.NeedsTranslation(rawPara, isMText: true, ctx.SourceLanguage, ctx.SkipNonTranslatableCodes, ctx.Discipline))
             {
                 resolvedParagraphs[i] = rawPara;
                 continue;
             }
 
-            var (protectedPara, tokens) = ProtectContent(rawPara, isMText: true, isDimension: false, usePlaceholderLock);
-            if (_sessionCache.TryGetValue(protectedPara, out var cached) &&
-                TryRestore(tokens, cached, out var cachedRestored, out _) && cachedRestored is not null)
+            var prepared = TextTranslationPipeline.Prepare(rawPara, isMText: true, isDimension: false, ctx);
+            if (TextTranslationPipeline.TryResolveLocalFastPath(prepared, ctx, out var fastPara, out var hitKind))
+            {
+                resolvedParagraphs[i] = fastPara;
+                if (hitKind is "rebar" or "glossary") Interlocked.Increment(ref _glossaryFastHits);
+                else Interlocked.Increment(ref _cacheHits);
+                continue;
+            }
+
+            var combinedTokens = CombineTokens(prepared.FormatTokens, prepared.TermTokens);
+            if (_sessionCache.TryGetValue(prepared.CacheKey, out var cached) &&
+                TextTranslationPipeline.TryRestoreCombinedTokens(cached, combinedTokens, _glossaryService, out var cachedRestored, out _) &&
+                !string.IsNullOrWhiteSpace(cachedRestored))
             {
                 resolvedParagraphs[i] = cachedRestored;
                 Interlocked.Increment(ref _cacheHits);
                 continue;
             }
 
-            if (allowExactFastPath && _glossaryMatcher!.TryExactMatch(protectedPara, out var exactHit))
-            {
-                _sessionCache[protectedPara] = exactHit;
-                resolvedParagraphs[i] = exactHit;
-                Interlocked.Increment(ref _glossaryFastHits);
-                continue;
-            }
-
-            if (settings.Translation.UseTranslationMemory && tokens.Count == 0 &&
-                TranslationMemoryService.Default.TryLookup(
-                    protectedPara,
-                    settings.Provider.SourceLanguage,
-                    settings.Provider.TargetLanguage,
-                    settings.Translation.DrawingStandard,
-                    out var paraTmHit,
-                    out _))
-            {
-                _sessionCache[protectedPara] = paraTmHit;
-                resolvedParagraphs[i] = paraTmHit;
-                Interlocked.Increment(ref _cacheHits);
-                continue;
-            }
-
-            toTranslate.Add(new PreparedParagraph(i, $"{unit.Id}#{i}", rawPara, protectedPara, tokens));
+            toTranslate.Add(new PreparedParagraph(i, $"{unit.Id}#{i}", rawPara, prepared.FinalProtectedText, prepared.CacheKey, combinedTokens));
         }
 
         if (toTranslate.Count > 0)
         {
-            // 按 6 段 / 750 字切分小块，确保推理/思考模型单次稳定高速返回
             var chunks = new List<List<PreparedParagraph>>();
             var cur = new List<PreparedParagraph>();
             var curChars = 0;
@@ -1232,22 +1326,10 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
             }
             if (cur.Count > 0) chunks.Add(cur);
 
-            // 同一合并块内的多个分片受限并行发送（最多 3 路），长篇总说明不再逐片串行等待；
-            // 各分片写入 resolvedParagraphs 的下标互不重叠，线程安全。
-            var innerConcurrency = Math.Max(1, Math.Min(3, settings.Translation.MaxConcurrentRequests));
-            using var chunkGate = new SemaphoreSlim(innerConcurrency, innerConcurrency);
+            // 复用全局并发上限（若仅 1 片直接就地执行，避免与外层 gate 产生额外并发放大）
             var chunkTasks = chunks.Select(async chunk =>
-            {
-                await chunkGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    await TranslateParagraphChunkRecursiveAsync(unit, chunk, settings, resolvedParagraphs, messages, cancellationToken).ConfigureAwait(false);
-                }
-                finally
-                {
-                    chunkGate.Release();
-                }
-            }).ToArray();
+                await TranslateParagraphChunkRecursiveAsync(unit, chunk, settings, resolvedParagraphs, messages, cancellationToken).ConfigureAwait(false)
+            ).ToArray();
             await Task.WhenAll(chunkTasks).ConfigureAwait(false);
         }
 
@@ -1327,9 +1409,10 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
             foreach (var p in chunk)
             {
                 if (map.TryGetValue(p.RequestId, out var rawTranslated) &&
-                    TryRestore(p.Tokens, rawTranslated, out var restored, out _) && restored is not null)
+                    TextTranslationPipeline.TryRestoreCombinedTokens(rawTranslated, p.Tokens, _glossaryService, out var restored, out _) &&
+                    !string.IsNullOrWhiteSpace(restored))
                 {
-                    _sessionCache[p.ProtectedText] = rawTranslated;
+                    _sessionCache[p.CacheKey] = rawTranslated;
                     resolvedParagraphs[p.Index] = restored;
                 }
                 else
@@ -1356,7 +1439,7 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         {
             throw;
         }
-        catch (Exception ex) when (chunk.Count > 1 && !IsNonRecoverableAuthOrConfigError(ex))
+        catch (Exception ex) when (chunk.Count > 1 && !ShouldAvoidSplittingBatch(ex))
         {
             // 折半拆小再译，彻底解决大段触发输出长度上限（finish_reason=length）或 JSON 截断的问题
             var mid = chunk.Count / 2;
@@ -1379,8 +1462,14 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
                 continue;
             }
 
-            _sessionCache[rep.ProtectedText] = translated;
-            if (duplicateGroups.TryGetValue(rep.ProtectedText, out var duplicates))
+            // 先校验格式/术语占位符能否无损恢复，严防坏结果污染 _sessionCache 毒化后续相同图元
+            var restoreOk = TextTranslationPipeline.TryRestoreCombinedTokens(translated, rep.Tokens, _glossaryService, out _, out _);
+            if (restoreOk)
+            {
+                _sessionCache[rep.CacheKey] = translated;
+            }
+
+            if (duplicateGroups.TryGetValue(rep.CacheKey, out var duplicates))
             {
                 for (var i = 0; i < duplicates.Count; i++)
                 {
@@ -1409,11 +1498,17 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
             glossaryHints = _glossaryMatcher.FindRelevantTerms(batch.Units.Select(x => x.ProtectedText), maxTerms: 40);
         }
 
+        var combinedContext = string.IsNullOrWhiteSpace(batch.ContextText)
+            ? _sheetContextHint
+            : string.IsNullOrWhiteSpace(_sheetContextHint)
+                ? batch.ContextText
+                : _sheetContextHint + "\n" + batch.ContextText;
+
         var requests = batch.Units
             .Select((unit, idx) => new TranslationRequestItem(
                 unit.Id,
                 unit.ProtectedText,
-                idx == 0 && !string.IsNullOrWhiteSpace(batch.ContextText) ? batch.ContextText : null,
+                idx == 0 && !string.IsNullOrWhiteSpace(combinedContext) ? combinedContext : null,
                 unit.Layer,
                 unit.EntityType,
                 idx == 0 && glossaryHints is not null && glossaryHints.Count > 0 ? glossaryHints : null))
@@ -1493,8 +1588,10 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
                 continue;
             }
 
-            // 双语分图层模式下自动跳过原文字备份专层（*_SRC），避免二次框选重复翻译
-            if (BilingualLayerNaming.IsSourceTextLayer(snapshot.Layer))
+            // 双语分图层模式下自动跳过原文字备份层（*_SRC）与译文专层（*_EN/*_ZH/*_RU），防止二次框选污染原文层或重复克隆
+            var isBilingualLayerOutput = TranslationOutputModes.Normalize(settings.Translation.OutputMode) == TranslationOutputModes.BilingualSeparateLayer;
+            if (BilingualLayerNaming.IsSourceTextLayer(snapshot.Layer) ||
+                (isBilingualLayerOutput && BilingualLayerNaming.IsTranslatedTextLayer(snapshot.Layer)))
             {
                 continue;
             }
@@ -1529,7 +1626,8 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
                     snapshot.SourceContent,
                     snapshot.IsMText,
                     settings.Provider.SourceLanguage,
-                    settings.Translation.SkipNonTranslatableCodes))
+                    settings.Translation.SkipNonTranslatableCodes,
+                    settings.Translation.Discipline))
             {
                 items.Add(new TranslationTaskItem(
                     snapshot,
@@ -1555,12 +1653,16 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         return items;
     }
 
-    private static bool IsNonRecoverableAuthOrConfigError(Exception exception)
+    private static bool ShouldAvoidSplittingBatch(Exception exception)
     {
         if (exception is HttpRequestException http)
         {
             var code = RuntimeCompatibility.GetStatusCode(http);
-            return code is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound;
+            return code is HttpStatusCode.Unauthorized
+                or HttpStatusCode.Forbidden
+                or HttpStatusCode.NotFound
+                or (HttpStatusCode)402
+                or (HttpStatusCode)429;
         }
         return false;
     }
@@ -1570,6 +1672,7 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         string RequestId,
         string RawMText,
         string ProtectedText,
+        string CacheKey,
         IReadOnlyDictionary<string, string> Tokens);
 
     private sealed record UnitBatch(string Id, IReadOnlyList<TranslationUnit> Units, string ContextText);
@@ -1580,7 +1683,8 @@ public sealed class TranslationCoordinator : ICancellableTranslationSession
         IReadOnlyDictionary<string, string> Translations,
         IReadOnlyList<string> Messages,
         string? ErrorMessage,
-        bool IsFatal)
+        bool IsFatal,
+        HashSet<string>? PreRestoredIds = null)
     {
         public static BatchOutcome Fatal(string error) => new(
             "fatal",
@@ -1605,8 +1709,11 @@ public sealed record TranslationUnit(
     bool SupportsMultiLine,
     int EntityCount,
     double BaseTextHeight = 0,
-    bool PreRestored = false)
+    bool PreRestored = false,
+    PreparedTextPayload? Prepared = null)
 {
+    public string CacheKey => Prepared?.CacheKey ?? ProtectedText;
+
     public string DisplayHandle => IsMergedBlock
         ? $"整段({EntityCount}行→MText)"
         : SingleItem?.Snapshot.Handle ?? Id;
@@ -1615,7 +1722,7 @@ public sealed record TranslationUnit(
         ? $"定宽整段({EntityCount}→MText)"
         : EntityType;
 
-    public static TranslationUnit FromSingle(TranslationTaskItem item) => new(
+    public static TranslationUnit FromSingle(TranslationTaskItem item, PreparedTextPayload? prepared = null) => new(
         item.Snapshot.Handle,
         IsMergedBlock: false,
         SingleItem: item,
@@ -1627,7 +1734,9 @@ public sealed record TranslationUnit(
         EntityType: item.Snapshot.DisplayObjectType,
         SupportsMultiLine: item.Snapshot.SupportsMultiLine,
         EntityCount: 1,
-        BaseTextHeight: item.Snapshot.TextHeight);
+        BaseTextHeight: item.Snapshot.TextHeight,
+        PreRestored: false,
+        Prepared: prepared);
 
     public static TranslationUnit FromMergedBlock(MergedParagraphBlock<TranslationTaskItem> block)
     {

@@ -41,6 +41,8 @@ public sealed class TranslationHistoryWindow : Window
 
     private StatusFilterKind _activeFilter = StatusFilterKind.All;
     private bool _closingFromHost;
+    private bool _suppressExternalReload;
+    private string _loadedFingerprintGuid = string.Empty;
 
     private TranslationHistoryWindow(Document document)
     {
@@ -159,19 +161,26 @@ public sealed class TranslationHistoryWindow : Window
 
     private void OnExternalHistoryChanged(string changedDrawingKey)
     {
-        if (!string.Equals(changedDrawingKey, _identity.DrawingKey, StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
+        if (_suppressExternalReload) return;
 
         try
         {
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                if (IsLoaded)
+                if (_suppressExternalReload || !IsLoaded || !TranslationSessionRegistry.IsDocumentAlive(_document))
                 {
-                    ReloadFromDisk(preserveDirtyEdits: true);
+                    return;
                 }
+
+                // 实时重新解析图纸标识，确保 SAVEAS 另存为后仍能收到外部变更通知
+                var liveIdentity = TranslationHistoryApplier.ResolveIdentity(_document);
+                if (!string.Equals(changedDrawingKey, liveIdentity.DrawingKey, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(changedDrawingKey, _identity.DrawingKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                ReloadFromDisk(preserveDirtyEdits: true);
             }));
         }
         catch { }
@@ -251,6 +260,10 @@ public sealed class TranslationHistoryWindow : Window
 
         var toolbar = new DockPanel();
         var rightTools = new StackPanel { Orientation = Orientation.Horizontal };
+        var locateCurrentBtn = UiTheme.Button("定位当前行", (_, _) => LocateSelectedRow(), ButtonKind.Secondary, 96);
+        locateCurrentBtn.ToolTip = "在 AutoCAD 视口中自动切换布局、居中缩放并高亮当前选中行对应的图元";
+        locateCurrentBtn.Margin = new Thickness(0, 0, 6, 0);
+        rightTools.Children.Add(locateCurrentBtn);
         var refreshBtn = UiTheme.Button("刷新", (_, _) => ReloadFromDisk(preserveDirtyEdits: true), ButtonKind.Secondary, 68);
         refreshBtn.Margin = new Thickness(0);
         rightTools.Children.Add(refreshBtn);
@@ -508,10 +521,18 @@ public sealed class TranslationHistoryWindow : Window
 
     private void OnGridBeginningEdit(object? sender, DataGridBeginningEditEventArgs e)
     {
-        if (e.Row.Item is HistoryRowViewModel row && row.IsReverted)
+        if (e.Row.Item is HistoryRowViewModel row)
         {
-            e.Cancel = true;
-            SetFeedback("该条翻译已撤销，暂不可直接编辑译文；如需修改请先点击“恢复译文”或重新翻译。", StatusKind.Warning);
+            if (row.IsReverted)
+            {
+                e.Cancel = true;
+                SetFeedback("该条翻译已撤销，暂不可直接编辑译文；如需修改请先点击“恢复译文”或重新翻译。", StatusKind.Warning);
+            }
+            else if (row.IsBilingualClonedTable)
+            {
+                e.Cancel = true;
+                SetFeedback("双语分图层克隆表格为整表摘要记录，不可直接在此处编辑整表文本；可点击“定位”在图纸中修改或点击“撤销翻译”。", StatusKind.Warning);
+            }
         }
     }
 
@@ -537,6 +558,7 @@ public sealed class TranslationHistoryWindow : Window
         }
 
         var doc = TranslationHistoryService.Default.Load(_identity);
+        _loadedFingerprintGuid = doc.FingerprintGuid ?? string.Empty;
         _allRows.Clear();
         // 最新记录显示在最顶部
         foreach (var entry in doc.Entries.OrderByDescending(e => e.Timestamp))
@@ -620,15 +642,22 @@ public sealed class TranslationHistoryWindow : Window
         if (!EnsureDocumentAlive()) return false;
         if (!row.CanSave) return false;
 
-        var result = TranslationHistoryApplier.ApplyEditedTranslation(_document, row.Entry, row.EditableTranslatedText, forceOverwrite: false);
+        var result = TranslationHistoryApplier.ApplyEditedTranslation(
+            _document,
+            row.Entry,
+            row.EditableTranslatedText,
+            forceOverwrite: false,
+            expectedFingerprintGuid: _loadedFingerprintGuid);
         if (result.Outcome == HistoryActionOutcome.Conflict)
         {
-            var currentPreview = Truncate(TranslationHistoryService.FormatForDisplay(result.CurrentDrawingText, row.Entry.SupportsMultiLine), 120);
+            var currentPreview = string.IsNullOrWhiteSpace(result.CurrentDrawingText)
+                ? result.Message
+                : Truncate(TranslationHistoryService.FormatForDisplay(result.CurrentDrawingText, row.Entry.SupportsMultiLine), 120);
             var targetPreview = Truncate(row.EditableTranslatedText, 120);
             var confirm = MessageBox.Show(
                 this,
-                $"图纸中对象 {row.Entry.LocationLabel} 的当前内容已被外部修改：\n\n" +
-                $"图纸当前内容：{currentPreview}\n" +
+                $"图纸中对象 {row.Entry.LocationLabel} 检测到不一致：\n\n" +
+                $"当前状态/内容：{currentPreview}\n" +
                 $"准备写入内容：{targetPreview}\n\n" +
                 "是否仍强制覆盖写入图纸？",
                 "检测到内容不一致",
@@ -640,7 +669,12 @@ public sealed class TranslationHistoryWindow : Window
                 SetFeedback($"已取消修改对象 {row.Entry.LocationLabel}。", StatusKind.Neutral);
                 return false;
             }
-            result = TranslationHistoryApplier.ApplyEditedTranslation(_document, row.Entry, row.EditableTranslatedText, forceOverwrite: true);
+            result = TranslationHistoryApplier.ApplyEditedTranslation(
+                _document,
+                row.Entry,
+                row.EditableTranslatedText,
+                forceOverwrite: true,
+                expectedFingerprintGuid: _loadedFingerprintGuid);
         }
 
         if (result.Outcome != HistoryActionOutcome.Success)
@@ -654,7 +688,16 @@ public sealed class TranslationHistoryWindow : Window
         row.Entry.Status = HistoryEntryStatuses.Edited;
         row.Entry.UpdatedAt = DateTimeOffset.Now;
         row.MarkSaved();
-        TranslationHistoryService.Default.UpdateEntry(_identity, row.Entry);
+
+        _suppressExternalReload = true;
+        try
+        {
+            TranslationHistoryService.Default.UpdateEntry(_identity, row.Entry);
+        }
+        finally
+        {
+            _suppressExternalReload = false;
+        }
         UpdateStatsAndSaveAllButton();
 
         if (!suppressIndividualSuccessMessage)
@@ -667,16 +710,42 @@ public sealed class TranslationHistoryWindow : Window
     private void SaveAllDirtyRows()
     {
         CommitPendingGridEdit();
+        if (!EnsureDocumentAlive()) return;
         var dirtyRows = _allRows.Where(r => r.CanSave).ToList();
         if (dirtyRows.Count == 0) return;
 
-        var ok = 0;
+        // 单次 CAD 事务批量写回（支持一次 UNDO）并单次原子落盘
+        var batchInput = dirtyRows.Select(r => (r.Entry, r.EditableTranslatedText)).ToList();
+        var outcomes = TranslationHistoryApplier.ApplyEditedTranslationsBatch(
+            _document,
+            batchInput,
+            forceOverwrite: false,
+            expectedFingerprintGuid: _loadedFingerprintGuid);
+
+        var okEntries = new List<TranslationHistoryEntry>();
+        var conflictRows = new List<HistoryRowViewModel>();
         var failed = 0;
+
         foreach (var row in dirtyRows)
         {
-            if (SaveSingleRow(row, suppressIndividualSuccessMessage: true))
+            if (!outcomes.TryGetValue(row.Entry.Id, out var res))
             {
-                ok++;
+                failed++;
+                continue;
+            }
+
+            if (res.Outcome == HistoryActionOutcome.Success)
+            {
+                row.Entry.CurrentTranslatedContent = res.ActualWrittenCadText ??
+                    TranslationHistoryService.ConvertDisplayToCadText(row.EditableTranslatedText, row.Entry.SupportsMultiLine);
+                row.Entry.Status = HistoryEntryStatuses.Edited;
+                row.Entry.UpdatedAt = DateTimeOffset.Now;
+                row.MarkSaved();
+                okEntries.Add(row.Entry);
+            }
+            else if (res.Outcome == HistoryActionOutcome.Conflict)
+            {
+                conflictRows.Add(row);
             }
             else
             {
@@ -684,10 +753,39 @@ public sealed class TranslationHistoryWindow : Window
             }
         }
 
+        if (okEntries.Count > 0)
+        {
+            _suppressExternalReload = true;
+            try
+            {
+                TranslationHistoryService.Default.UpdateEntriesBatch(_identity, okEntries);
+            }
+            finally
+            {
+                _suppressExternalReload = false;
+            }
+        }
+
+        // 仅对少数存在内容冲突的条目逐条弹框确认
+        var conflictSaved = 0;
+        foreach (var cRow in conflictRows)
+        {
+            if (SaveSingleRow(cRow, suppressIndividualSuccessMessage: true))
+            {
+                conflictSaved++;
+            }
+            else
+            {
+                failed++;
+            }
+        }
+
+        UpdateStatsAndSaveAllButton();
+        var totalOk = okEntries.Count + conflictSaved;
         SetFeedback(
             failed == 0
-                ? $"已成功保存并写回全部 {ok} 条修改。"
-                : $"批量保存完成：成功 {ok} 条，未保存/失败 {failed} 条。",
+                ? $"已成功单事务批量写回全部 {totalOk} 条修改。"
+                : $"批量保存完成：成功 {totalOk} 条，未保存/失败 {failed} 条。",
             failed == 0 ? StatusKind.Success : StatusKind.Warning);
     }
 
@@ -699,7 +797,7 @@ public sealed class TranslationHistoryWindow : Window
 
         if (row.IsReverted)
         {
-            var reapplyResult = TranslationHistoryApplier.ReapplyTranslation(_document, row.Entry);
+            var reapplyResult = TranslationHistoryApplier.ReapplyTranslation(_document, row.Entry, _loadedFingerprintGuid);
             if (reapplyResult.Outcome != HistoryActionOutcome.Success)
             {
                 SetFeedback($"恢复译文失败（{row.Entry.LocationLabel}）：{reapplyResult.Message}", StatusKind.Error);
@@ -713,21 +811,31 @@ public sealed class TranslationHistoryWindow : Window
             row.Entry.RevertedAt = null;
             row.Entry.UpdatedAt = DateTimeOffset.Now;
             row.RefreshAfterStatusChange();
-            TranslationHistoryService.Default.UpdateEntry(_identity, row.Entry);
+            _suppressExternalReload = true;
+            try
+            {
+                TranslationHistoryService.Default.UpdateEntry(_identity, row.Entry);
+            }
+            finally
+            {
+                _suppressExternalReload = false;
+            }
             RefreshGridFilter();
             SetFeedback($"已重新应用译文到图纸：{row.Entry.LocationLabel}。", StatusKind.Success);
             return;
         }
 
-        var revertResult = TranslationHistoryApplier.RevertTranslation(_document, row.Entry, forceOverwrite: false);
+        var revertResult = TranslationHistoryApplier.RevertTranslation(_document, row.Entry, forceOverwrite: false, expectedFingerprintGuid: _loadedFingerprintGuid);
         if (revertResult.Outcome == HistoryActionOutcome.Conflict)
         {
-            var currentPreview = Truncate(TranslationHistoryService.FormatForDisplay(revertResult.CurrentDrawingText, row.Entry.SupportsMultiLine), 120);
+            var currentPreview = string.IsNullOrWhiteSpace(revertResult.CurrentDrawingText)
+                ? revertResult.Message
+                : Truncate(TranslationHistoryService.FormatForDisplay(revertResult.CurrentDrawingText, row.Entry.SupportsMultiLine), 120);
             var originalPreview = Truncate(row.SourceDisplay, 120);
             var confirm = MessageBox.Show(
                 this,
-                $"图纸中对象 {row.Entry.LocationLabel} 的当前内容与本条历史译文不一致：\n\n" +
-                $"图纸当前内容：{currentPreview}\n" +
+                $"图纸中对象 {row.Entry.LocationLabel} 检测到不一致：\n\n" +
+                $"当前状态/内容：{currentPreview}\n" +
                 $"撤销后将还原为：{originalPreview}\n\n" +
                 "是否仍强制撤销并还原为翻译前原文？",
                 "确认撤销翻译",
@@ -739,7 +847,7 @@ public sealed class TranslationHistoryWindow : Window
                 SetFeedback($"已取消撤销对象 {row.Entry.LocationLabel}。", StatusKind.Neutral);
                 return;
             }
-            revertResult = TranslationHistoryApplier.RevertTranslation(_document, row.Entry, forceOverwrite: true);
+            revertResult = TranslationHistoryApplier.RevertTranslation(_document, row.Entry, forceOverwrite: true, expectedFingerprintGuid: _loadedFingerprintGuid);
         }
 
         if (revertResult.Outcome != HistoryActionOutcome.Success)
@@ -751,14 +859,42 @@ public sealed class TranslationHistoryWindow : Window
         row.Entry.Status = HistoryEntryStatuses.Reverted;
         row.Entry.RevertedAt = DateTimeOffset.Now;
         row.RefreshAfterStatusChange();
-        TranslationHistoryService.Default.UpdateEntry(_identity, row.Entry);
+        _suppressExternalReload = true;
+        try
+        {
+            TranslationHistoryService.Default.UpdateEntry(_identity, row.Entry);
+        }
+        finally
+        {
+            _suppressExternalReload = false;
+        }
         RefreshGridFilter();
         SetFeedback($"{revertResult.Message}（{row.Entry.LocationLabel}）", StatusKind.Success);
+    }
+
+    private void LocateSelectedRow()
+    {
+        if (_grid.SelectedItem is not HistoryRowViewModel row)
+        {
+            SetFeedback("请先在列表中选中一行，或直接点击目标行右侧的「定位」按钮。", StatusKind.Warning);
+            return;
+        }
+        if (!EnsureDocumentAlive()) return;
+
+        if (TranslationHistoryApplier.TryZoomToEntity(_document, row.Entry, out var msg))
+        {
+            SetFeedback(msg, StatusKind.Info);
+        }
+        else
+        {
+            SetFeedback(msg, StatusKind.Warning);
+        }
     }
 
     private void OnRowLocateClick(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not HistoryRowViewModel row) return;
+        _grid.SelectedItem = row;
         if (!EnsureDocumentAlive()) return;
 
         if (TranslationHistoryApplier.TryZoomToEntity(_document, row.Entry, out var msg))
@@ -915,9 +1051,11 @@ public sealed class TranslationHistoryWindow : Window
 
         public bool IsReverted => string.Equals(Entry.Status, HistoryEntryStatuses.Reverted, StringComparison.OrdinalIgnoreCase);
         public bool IsMergedBlock => string.Equals(Entry.Kind, HistoryEntryKinds.MergedMText, StringComparison.OrdinalIgnoreCase);
+        public bool IsBilingualClonedTable => string.Equals(Entry.Kind, HistoryEntryKinds.BilingualClonedTable, StringComparison.OrdinalIgnoreCase);
 
         public bool IsDirty =>
             !IsReverted &&
+            !IsBilingualClonedTable &&
             !string.Equals(
                 _editableTranslatedText.Replace("\r\n", "\n"),
                 _savedTranslatedDisplay.Replace("\r\n", "\n"),

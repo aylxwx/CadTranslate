@@ -195,4 +195,29 @@ public static class TextStyleAdjustCalculator
         var tbl = Math.Max(0.45, Math.Min(1.0, l.TableMinimumTextScale));
         return $"当前自适应下限：单行宽比 ≥ {wf.ToString("0.##", CultureInfo.InvariantCulture)} · 单行字高 ≥ {db.ToString("0.##", CultureInfo.InvariantCulture)}× · 表格字高 ≥ {tbl.ToString("0.##", CultureInfo.InvariantCulture)}×";
     }
+
+    /// <summary>
+    /// 按当前视口纵横比计算定位缩放后的视口宽高（兼顾文字清晰可读与周边图纸上下文，杜绝 NaN/零宽与过度裁切）。
+    /// </summary>
+    public static (double Width, double Height) ComputeLocateFramedViewSize(
+        double extentsWidth,
+        double extentsHeight,
+        double currentViewWidth,
+        double currentViewHeight)
+    {
+        var safeW = Math.Max(0.1, double.IsNaN(extentsWidth) || double.IsInfinity(extentsWidth) ? 1.0 : extentsWidth);
+        var safeH = Math.Max(0.1, double.IsNaN(extentsHeight) || double.IsInfinity(extentsHeight) ? 1.0 : extentsHeight);
+        var aspect = currentViewWidth > 1e-6 && currentViewHeight > 1e-6 &&
+                     !double.IsNaN(currentViewWidth) && !double.IsInfinity(currentViewWidth) &&
+                     !double.IsNaN(currentViewHeight) && !double.IsInfinity(currentViewHeight)
+            ? Math.Max(0.35, Math.Min(4.0, currentViewWidth / currentViewHeight))
+            : 1.6;
+
+        var paddedW = Math.Max(1.0, safeW * 3.2);
+        var paddedH = Math.Max(1.0, Math.Max(safeH * 5.5, safeW * 0.45));
+
+        var finalH = Math.Max(paddedH, paddedW / aspect);
+        var finalW = Math.Max(paddedW, finalH * aspect);
+        return (finalW, finalH);
+    }
 }

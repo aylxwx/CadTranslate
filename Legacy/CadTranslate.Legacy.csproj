@@ -9,9 +9,9 @@
     <PlatformTarget>x64</PlatformTarget>
     <AssemblyName>CadTranslate</AssemblyName>
     <RootNamespace>CadTranslate</RootNamespace>
-    <Version>1.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
     <Product>同圆CAD翻译助手</Product>
     <Company>同圆设计</Company>
     <Nullable>enable</Nullable>
@@ -57,6 +57,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="..\Resources\glossary.default.json" LogicalName="CadTranslate.glossary.default.json" />
+    <EmbeddedResource Include="..\Resources\nonai.english.tsv.gz" LogicalName="CadTranslate.nonai.english.tsv.gz" />
     <None Include="..\Resources\settings.template.json" Link="settings.template.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\Resources\glossary.sample.json" Link="glossary.sample.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\Resources\glossary.default.json" Link="glossary.default.json" CopyToOutputDirectory="PreserveNewest" />

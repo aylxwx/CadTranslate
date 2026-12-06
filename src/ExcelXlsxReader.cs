@@ -205,6 +205,12 @@ public static class ExcelXlsxReader
 
     private static string ReadCellValue(XmlReader cellSub, string cellType, IReadOnlyList<string> sharedStrings)
     {
+        // 公式错误单元格（#N/A / #REF! / #VALUE! / #NAME?）忽略为空，绝不污染 DWG 图面
+        if (string.Equals(cellType, "e", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
         if (string.Equals(cellType, "inlineStr", StringComparison.OrdinalIgnoreCase))
         {
             return ReadAllTextNodesInSubtree(cellSub);
@@ -235,17 +241,25 @@ public static class ExcelXlsxReader
 
     private static string ReadAllTextNodesInSubtree(XmlReader sub)
     {
+        // 注意：ReadElementContentAsString() 与 Skip() 均已将 XmlReader 推进至下一节点，
+        // 不可在 while(sub.Read()) 中二次步进，否则会漏跳过紧随其后的 <rPh> 中文拼音节点！
         var sb = new StringBuilder();
-        while (sub.Read())
+        var hasNode = sub.Read();
+        while (hasNode)
         {
             if (sub.NodeType == XmlNodeType.Element && sub.LocalName == "t")
             {
                 sb.Append(sub.ReadElementContentAsString());
+                hasNode = !sub.EOF;
             }
             else if (sub.NodeType == XmlNodeType.Element && (sub.LocalName == "rPh" || sub.LocalName == "phoneticPr"))
             {
-                // 跳过拼音注音附加节点，防止中文单元格读出重复拼音字符
                 sub.Skip();
+                hasNode = !sub.EOF;
+            }
+            else
+            {
+                hasNode = sub.Read();
             }
         }
         return sb.ToString().Replace("\r\n", "\n").Replace("\r", "\n");
@@ -274,9 +288,15 @@ public static class ExcelXlsxReader
             {
                 break;
             }
+
+            // Excel 最大列为 XFD (16384)，防止畸形单元格引用触发超大数组 OOM
+            if (acc > 16384)
+            {
+                return false;
+            }
         }
 
-        if (!hasLetters) return false;
+        if (!hasLetters || acc <= 0) return false;
         zeroBasedColumn = acc - 1;
         return true;
     }

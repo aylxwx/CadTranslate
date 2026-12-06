@@ -53,11 +53,24 @@ public static class TranslationHistoryApplier
         Document document,
         TranslationHistoryEntry entry,
         string newDisplayText,
-        bool forceOverwrite = false)
+        bool forceOverwrite = false,
+        string? expectedFingerprintGuid = null)
     {
         if (!TranslationSessionRegistry.IsDocumentReadyForWrite(document))
         {
             return new HistoryActionResult(HistoryActionOutcome.NotReady, "当前图纸正在执行其他 AutoCAD 命令，请先按 ESC 结束命令后再保存修改。");
+        }
+
+        if (string.Equals(entry.Kind, HistoryEntryKinds.BilingualClonedTable, StringComparison.OrdinalIgnoreCase))
+        {
+            return new HistoryActionResult(HistoryActionOutcome.InvalidInput, "双语分图层克隆表格为整表摘要记录，不支持在此处直接编辑整表文本；请使用“撤销翻译”或在图纸中直接编辑。");
+        }
+
+        if (!forceOverwrite && IsFingerprintMismatch(document, expectedFingerprintGuid))
+        {
+            return new HistoryActionResult(
+                HistoryActionOutcome.Conflict,
+                "当前图纸的内部指纹（FingerprintGuid）与历史记录文件不一致，可能打开了同名但非同一来源的图纸，已阻止直接写回。");
         }
 
         var candidateCadText = TranslationHistoryService.ConvertDisplayToCadText(newDisplayText, entry.SupportsMultiLine);
@@ -98,6 +111,7 @@ public static class TranslationHistoryApplier
 
                 var dbObject = tx.GetObject(objectId, OpenMode.ForWrite, false);
                 var actualWritten = WriteRawTextPreservingLayout(document.Database, dbObject, candidateCadText);
+                MarkOwnerBlockReferencesModified(tx, liveSnapshot.OwnerId);
                 tx.Commit();
                 TryRefreshScreen(document);
 
@@ -123,14 +137,192 @@ public static class TranslationHistoryApplier
         }
     }
 
+    /// <summary>
+    /// 单次事务批量写回多条人工修订译文（支持一次 UNDO，并避免逐条刷屏与重复 GenerateLayout）。
+    /// </summary>
+    public static Dictionary<string, HistoryActionResult> ApplyEditedTranslationsBatch(
+        Document document,
+        IReadOnlyList<(TranslationHistoryEntry Entry, string NewDisplayText)> items,
+        bool forceOverwrite = false,
+        string? expectedFingerprintGuid = null)
+    {
+        var outcomes = new Dictionary<string, HistoryActionResult>(StringComparer.Ordinal);
+        if (items.Count == 0) return outcomes;
+
+        if (!TranslationSessionRegistry.IsDocumentReadyForWrite(document))
+        {
+            foreach (var (entry, _) in items)
+            {
+                outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.NotReady, "当前图纸正在执行其他 AutoCAD 命令，请先按 ESC 结束命令后再保存修改。");
+            }
+            return outcomes;
+        }
+
+        if (!forceOverwrite && IsFingerprintMismatch(document, expectedFingerprintGuid))
+        {
+            foreach (var (entry, _) in items)
+            {
+                outcomes[entry.Id] = new HistoryActionResult(
+                    HistoryActionOutcome.Conflict,
+                    "当前图纸指纹（FingerprintGuid）与历史记录文件不一致，已阻止批量写回。");
+            }
+            return outcomes;
+        }
+
+        var tmPairs = new List<(string Source, string Target, string SrcLang, string DstLang)>();
+        var touchedTables = new Dictionary<ObjectId, Table>();
+        var touchedBlockOwners = new HashSet<ObjectId>();
+        var anyCommitted = false;
+
+        try
+        {
+            using (document.LockDocument())
+            using (var tx = document.Database.TransactionManager.StartTransaction())
+            {
+                foreach (var (entry, newDisplayText) in items)
+                {
+                    if (string.Equals(entry.Kind, HistoryEntryKinds.BilingualClonedTable, StringComparison.OrdinalIgnoreCase))
+                    {
+                        outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.InvalidInput, "双语克隆表摘要记录不支持直接编辑。");
+                        continue;
+                    }
+
+                    var candidateCad = TranslationHistoryService.ConvertDisplayToCadText(newDisplayText, entry.SupportsMultiLine);
+                    if ((entry.IsMText || string.Equals(entry.Kind, HistoryEntryKinds.MergedMText, StringComparison.OrdinalIgnoreCase)) &&
+                        !MTextFormatProtector.HasBalancedBraces(candidateCad))
+                    {
+                        outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.InvalidInput, "多行文字译文中的花括号 { 与 } 不配对。");
+                        continue;
+                    }
+
+                    if (!TryResolveHandle(document.Database, entry.TargetHandle, out var objectId) || objectId.IsErased)
+                    {
+                        outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.EntityMissing, $"未找到句柄为 {entry.TargetHandle} 的对象。");
+                        continue;
+                    }
+
+                    if (string.Equals(entry.Kind, HistoryEntryKinds.TableCell, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!entry.TableRow.HasValue || !entry.TableColumn.HasValue ||
+                            tx.GetObject(objectId, OpenMode.ForRead, false) is not Table readTbl)
+                        {
+                            outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.EntityMissing, $"对象 {entry.TargetHandle} 已不是有效 TABLE。");
+                            continue;
+                        }
+
+                        var r = entry.TableRow.Value;
+                        var c = entry.TableColumn.Value;
+                        if (r < 0 || r >= readTbl.Rows.Count || c < 0 || c >= readTbl.Columns.Count)
+                        {
+                            outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.EntityMissing, $"表格 {entry.TargetHandle} 维度已改变。");
+                            continue;
+                        }
+
+                        var liveText = readTbl.Cells[r, c].TextString ?? string.Empty;
+                        if (!forceOverwrite && !EqualsNormalized(liveText, entry.CurrentTranslatedContent))
+                        {
+                            outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.Conflict, "图纸中该单元格内容已变更。", CurrentDrawingText: liveText);
+                            continue;
+                        }
+
+                        var writeTbl = (Table)tx.GetObject(objectId, OpenMode.ForWrite, false);
+                        writeTbl.Cells[r, c].TextString = candidateCad;
+                        touchedTables[objectId] = writeTbl;
+                        var actualCell = writeTbl.Cells[r, c].TextString ?? candidateCad;
+                        outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.Success, "已写回。", ActualWrittenCadText: actualCell);
+                        tmPairs.Add((entry.SourceContent, actualCell, entry.SourceLanguage, entry.TargetLanguage));
+                        anyCommitted = true;
+                        continue;
+                    }
+
+                    var liveSnapshot = CadTextAccess.Read(tx, objectId);
+                    if (liveSnapshot is null)
+                    {
+                        outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.EntityMissing, $"对象 {entry.TargetHandle} 已不是可写文字对象。");
+                        continue;
+                    }
+
+                    if (!forceOverwrite && !EqualsNormalized(liveSnapshot.SourceContent, entry.CurrentTranslatedContent))
+                    {
+                        outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.Conflict, "图纸中该对象内容已变更。", CurrentDrawingText: liveSnapshot.SourceContent);
+                        continue;
+                    }
+
+                    var dbObj = tx.GetObject(objectId, OpenMode.ForWrite, false);
+                    var actualWritten = WriteRawTextPreservingLayout(document.Database, dbObj, candidateCad);
+                    if (liveSnapshot.OwnerId.IsValid) touchedBlockOwners.Add(liveSnapshot.OwnerId);
+                    outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.Success, "已写回。", ActualWrittenCadText: actualWritten);
+                    tmPairs.Add((entry.SourceContent, actualWritten, entry.SourceLanguage, entry.TargetLanguage));
+                    anyCommitted = true;
+                }
+
+                foreach (var tbl in touchedTables.Values)
+                {
+                    try { tbl.GenerateLayout(); } catch { }
+                    tbl.RecordGraphicsModified(true);
+                }
+
+                foreach (var ownerId in touchedBlockOwners)
+                {
+                    MarkOwnerBlockReferencesModified(tx, ownerId);
+                }
+
+                if (anyCommitted)
+                {
+                    tx.Commit();
+                }
+            }
+
+            if (anyCommitted)
+            {
+                TryRefreshScreen(document);
+                try
+                {
+                    var std = AppSettings.Load().Translation.DrawingStandard;
+                    foreach (var grp in tmPairs.GroupBy(x => (x.SrcLang, x.DstLang)))
+                    {
+                        TranslationMemoryService.Default.RecordBatch(
+                            grp.Select(x => (x.Source, x.Target)).ToArray(),
+                            grp.Key.SrcLang,
+                            grp.Key.DstLang,
+                            std,
+                            isVerified: true);
+                    }
+                }
+                catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            var errMsg = TranslationSessionRegistry.DescribeWriteError(ex);
+            foreach (var (entry, _) in items)
+            {
+                if (!outcomes.ContainsKey(entry.Id))
+                {
+                    outcomes[entry.Id] = new HistoryActionResult(HistoryActionOutcome.Failed, errMsg);
+                }
+            }
+        }
+
+        return outcomes;
+    }
+
     public static HistoryActionResult RevertTranslation(
         Document document,
         TranslationHistoryEntry entry,
-        bool forceOverwrite = false)
+        bool forceOverwrite = false,
+        string? expectedFingerprintGuid = null)
     {
         if (!TranslationSessionRegistry.IsDocumentReadyForWrite(document))
         {
             return new HistoryActionResult(HistoryActionOutcome.NotReady, "当前图纸正在执行其他 AutoCAD 命令，请先按 ESC 结束命令后再撤销翻译。");
+        }
+
+        if (!forceOverwrite && IsFingerprintMismatch(document, expectedFingerprintGuid))
+        {
+            return new HistoryActionResult(
+                HistoryActionOutcome.Conflict,
+                "当前图纸的内部指纹（FingerprintGuid）与历史记录文件不一致，可能打开了同名异图；为防止误删无关图元，已阻止撤销。");
         }
 
         try
@@ -151,6 +343,33 @@ public static class TranslationHistoryApplier
                 if (string.Equals(entry.Kind, HistoryEntryKinds.BilingualClonedEntity, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(entry.Kind, HistoryEntryKinds.BilingualClonedTable, StringComparison.OrdinalIgnoreCase))
                 {
+                    var isClonedTable = string.Equals(entry.Kind, HistoryEntryKinds.BilingualClonedTable, StringComparison.OrdinalIgnoreCase);
+                    var readClone = tx.GetObject(objectId, OpenMode.ForRead, false);
+
+                    // 严格类型与内容校验，绝不盲目 Erase(true) 误删非译文图元
+                    if (isClonedTable)
+                    {
+                        if (readClone is not Table)
+                        {
+                            return new HistoryActionResult(HistoryActionOutcome.Conflict, $"句柄 {entry.TargetHandle} 指向的对象已不是 AutoCAD TABLE，已阻止删除。");
+                        }
+                    }
+                    else
+                    {
+                        var liveCloneSnap = CadTextAccess.Read(tx, objectId);
+                        if (liveCloneSnap is null)
+                        {
+                            return new HistoryActionResult(HistoryActionOutcome.Conflict, $"句柄 {entry.TargetHandle} 指向的对象已不是文字实体，已阻止删除。");
+                        }
+                        if (!forceOverwrite && !EqualsNormalized(liveCloneSnap.SourceContent, entry.CurrentTranslatedContent))
+                        {
+                            return new HistoryActionResult(
+                                HistoryActionOutcome.Conflict,
+                                "双语译文层实体的当前内容与历史记录不一致。",
+                                CurrentDrawingText: liveCloneSnap.SourceContent);
+                        }
+                    }
+
                     var clonedObj = tx.GetObject(objectId, OpenMode.ForWrite, false);
                     clonedObj.Erase(true);
 
@@ -194,6 +413,7 @@ public static class TranslationHistoryApplier
 
                 var dbObject = tx.GetObject(objectId, OpenMode.ForWrite, false);
                 RestoreSingleEntity(document.Database, dbObject, entry);
+                MarkOwnerBlockReferencesModified(tx, liveSnapshot.OwnerId);
                 tx.Commit();
                 TryRefreshScreen(document);
                 return new HistoryActionResult(HistoryActionOutcome.Success, "已将该对象恢复为翻译前原文及原始样式。");
@@ -207,7 +427,8 @@ public static class TranslationHistoryApplier
 
     public static HistoryActionResult ReapplyTranslation(
         Document document,
-        TranslationHistoryEntry entry)
+        TranslationHistoryEntry entry,
+        string? expectedFingerprintGuid = null)
     {
         if (string.Equals(entry.Kind, HistoryEntryKinds.MergedMText, StringComparison.OrdinalIgnoreCase))
         {
@@ -221,11 +442,56 @@ public static class TranslationHistoryApplier
             return new HistoryActionResult(HistoryActionOutcome.NotReady, "当前图纸正在执行其他 AutoCAD 命令，请先按 ESC 结束命令后再操作。");
         }
 
+        if (IsFingerprintMismatch(document, expectedFingerprintGuid))
+        {
+            return new HistoryActionResult(
+                HistoryActionOutcome.Conflict,
+                "当前图纸指纹（FingerprintGuid）与历史记录文件不一致，已阻止恢复译文。");
+        }
+
         try
         {
             using (document.LockDocument())
             using (var tx = document.Database.TransactionManager.StartTransaction())
             {
+                // 双语分图层克隆体：尝试同会话反擦除（openErased: true）并将原实体移回 *_SRC 层
+                if (string.Equals(entry.Kind, HistoryEntryKinds.BilingualClonedEntity, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(entry.Kind, HistoryEntryKinds.BilingualClonedTable, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!TryResolveHandle(document.Database, entry.TargetHandle, out var cloneId))
+                    {
+                        return new HistoryActionResult(
+                            HistoryActionOutcome.EntityMissing,
+                            "已撤销的双语克隆实体已随图纸保存彻底清理，请重新选择原实体执行双语分图层翻译。");
+                    }
+
+                    if (cloneId.IsErased)
+                    {
+                        var erasedObj = tx.GetObject(cloneId, OpenMode.ForWrite, openErased: true);
+                        erasedObj.Erase(false);
+                        if (erasedObj is Entity restoredEnt)
+                        {
+                            restoredEnt.RecordGraphicsModified(true);
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(entry.SourceEntityHandle) &&
+                        !string.IsNullOrWhiteSpace(entry.OriginalLayer) &&
+                        TryResolveHandle(document.Database, entry.SourceEntityHandle, out var srcId) &&
+                        srcId.IsValid && !srcId.IsErased &&
+                        tx.GetObject(srcId, OpenMode.ForWrite, false) is Entity srcEnt)
+                    {
+                        var (srcLayer, _) = BilingualLayerNaming.BuildLayerPair(entry.OriginalLayer, entry.TargetLanguage);
+                        BilingualLayerService.EnsureDerivedLayer(tx, document.Database, entry.OriginalLayer, srcLayer, 0);
+                        srcEnt.Layer = srcLayer;
+                        srcEnt.RecordGraphicsModified(true);
+                    }
+
+                    tx.Commit();
+                    TryRefreshScreen(document);
+                    return new HistoryActionResult(HistoryActionOutcome.Success, "已恢复双语译文层克隆实体。", ActualWrittenCadText: entry.CurrentTranslatedContent);
+                }
+
                 if (!TryResolveHandle(document.Database, entry.TargetHandle, out var objectId) || objectId.IsErased)
                 {
                     return new HistoryActionResult(HistoryActionOutcome.EntityMissing, $"图纸中未找到句柄为 {entry.TargetHandle} 的对象。");
@@ -236,8 +502,10 @@ public static class TranslationHistoryApplier
                     return ApplyTableCellEdit(document, tx, objectId, entry, entry.CurrentTranslatedContent, forceOverwrite: true);
                 }
 
+                var snap = CadTextAccess.Read(tx, objectId);
                 var dbObject = tx.GetObject(objectId, OpenMode.ForWrite, false);
                 var actualWritten = WriteRawTextPreservingLayout(document.Database, dbObject, entry.CurrentTranslatedContent);
+                if (snap is not null) MarkOwnerBlockReferencesModified(tx, snap.OwnerId);
                 tx.Commit();
                 TryRefreshScreen(document);
                 return new HistoryActionResult(HistoryActionOutcome.Success, "已重新应用译文到图纸。", ActualWrittenCadText: actualWritten);
@@ -251,64 +519,24 @@ public static class TranslationHistoryApplier
 
     public static bool TryZoomToEntity(Document document, TranslationHistoryEntry entry, out string message)
     {
-        message = string.Empty;
+        if (!TranslationSessionRegistry.IsDocumentAlive(document))
+        {
+            message = "目标图纸已关闭或不可用，无法定位。";
+            return false;
+        }
+
         if (!TranslationSessionRegistry.IsDocumentReadyForWrite(document))
         {
             message = "当前图纸正在执行其他 AutoCAD 命令，请先按 ESC 结束命令后再定位图元。";
             return false;
         }
 
+        List<ObjectId> targetIds;
         try
         {
             using (document.LockDocument())
-            using (var tx = document.Database.TransactionManager.StartTransaction())
             {
-                var targetIds = ResolveLiveEntityIdsForLocate(document.Database, entry);
-                if (targetIds.Count == 0)
-                {
-                    message = $"图纸中未找到句柄 {entry.TargetHandle} 对应的有效图元（可能已被删除）。";
-                    return false;
-                }
-
-                Extents3d? union = null;
-                foreach (var id in targetIds)
-                {
-                    if (tx.GetObject(id, OpenMode.ForRead, false) is Entity ent)
-                    {
-                        try
-                        {
-                            var ext = ent.GeometricExtents;
-                            if (union is null)
-                            {
-                                union = ext;
-                            }
-                            else
-                            {
-                                var combined = union.Value;
-                                combined.AddExtents(ext);
-                                union = combined;
-                            }
-                        }
-                        catch
-                        {
-                            // Skip entities without measurable extents.
-                        }
-                    }
-                }
-
-                tx.Commit();
-
-                var editor = document.Editor;
-                try { editor.SetImpliedSelection(targetIds.ToArray()); } catch { }
-
-                if (union.HasValue)
-                {
-                    ZoomToExtents(editor, union.Value);
-                }
-
-                TryRefreshScreen(document);
-                message = $"已定位并高亮对象 {entry.LocationLabel}。";
-                return true;
+                targetIds = ResolveLiveEntityIdsForLocate(document.Database, entry);
             }
         }
         catch (Exception ex)
@@ -316,6 +544,14 @@ public static class TranslationHistoryApplier
             message = $"定位图元失败：{TranslationSessionRegistry.DescribeWriteError(ex)}";
             return false;
         }
+
+        if (targetIds.Count == 0)
+        {
+            message = $"图纸中未找到句柄 {entry.TargetHandle} 对应的有效图元（可能已被删除）。";
+            return false;
+        }
+
+        return CadEntityLocator.LocateByObjectIds(document, targetIds, entry.LocationLabel, out message);
     }
 
     private static HistoryActionResult ApplyTableCellEdit(
@@ -585,17 +821,20 @@ public static class TranslationHistoryApplier
         switch (dbObject)
         {
             case AttributeReference attRef:
-                if (attRef.IsMTextAttribute && attRef.MTextAttribute is not null)
+                if (attRef.IsMTextAttribute)
                 {
-                    var mt = attRef.MTextAttribute;
-                    mt.Contents = entry.SourceContent;
-                    if (entry.OriginalHeight > 0.001) mt.TextHeight = entry.OriginalHeight;
-                    if (entry.OriginalLayoutWidth >= 0)
+                    using var mt = attRef.MTextAttribute;
+                    if (mt is not null)
                     {
-                        mt.Width = entry.OriginalLayoutWidth;
+                        mt.Contents = entry.SourceContent;
+                        if (entry.OriginalHeight > 0.001) mt.TextHeight = entry.OriginalHeight;
+                        if (entry.OriginalLayoutWidth >= 0)
+                        {
+                            mt.Width = entry.OriginalLayoutWidth;
+                        }
+                        attRef.MTextAttribute = mt;
+                        attRef.UpdateMTextAttribute();
                     }
-                    attRef.MTextAttribute = mt;
-                    attRef.UpdateMTextAttribute();
                 }
                 else
                 {
@@ -626,14 +865,17 @@ public static class TranslationHistoryApplier
                 break;
 
             case MLeader mleader:
-                if (mleader.ContentType == ContentType.MTextContent && mleader.MText is not null)
+                if (mleader.ContentType == ContentType.MTextContent)
                 {
-                    var mt = mleader.MText;
-                    mt.Contents = entry.SourceContent;
-                    if (entry.OriginalHeight > 0.001) mt.TextHeight = entry.OriginalHeight;
-                    if (entry.OriginalLayoutWidth >= 0) mt.Width = entry.OriginalLayoutWidth;
-                    mleader.MText = mt;
-                    mleader.RecordGraphicsModified(true);
+                    using var mt = mleader.MText;
+                    if (mt is not null)
+                    {
+                        mt.Contents = entry.SourceContent;
+                        if (entry.OriginalHeight > 0.001) mt.TextHeight = entry.OriginalHeight;
+                        if (entry.OriginalLayoutWidth >= 0) mt.Width = entry.OriginalLayoutWidth;
+                        mleader.MText = mt;
+                        mleader.RecordGraphicsModified(true);
+                    }
                 }
                 break;
 
@@ -656,16 +898,20 @@ public static class TranslationHistoryApplier
         switch (dbObject)
         {
             case AttributeReference attRef:
-                if (attRef.IsMTextAttribute && attRef.MTextAttribute is not null)
+                if (attRef.IsMTextAttribute)
                 {
-                    var mt = attRef.MTextAttribute;
-                    var prevWidth = mt.Width;
-                    mt.Contents = content;
-                    if (prevWidth > 0.01) mt.Width = prevWidth;
-                    attRef.MTextAttribute = mt;
-                    attRef.UpdateMTextAttribute();
-                    attRef.RecordGraphicsModified(true);
-                    return attRef.MTextAttribute?.Contents ?? content;
+                    using var mt = attRef.MTextAttribute;
+                    if (mt is not null)
+                    {
+                        var prevWidth = mt.Width;
+                        mt.Contents = content;
+                        if (prevWidth > 0.01) mt.Width = prevWidth;
+                        attRef.MTextAttribute = mt;
+                        attRef.UpdateMTextAttribute();
+                        attRef.RecordGraphicsModified(true);
+                        using var verifyMt = attRef.MTextAttribute;
+                        return verifyMt?.Contents ?? content;
+                    }
                 }
                 attRef.TextString = content;
                 DesignNoteLayoutService.AdjustDbTextAlignmentSafe(attRef, database);
@@ -689,17 +935,26 @@ public static class TranslationHistoryApplier
                 return mtext.Contents ?? content;
 
             case MLeader mleader:
-                if (mleader.ContentType != ContentType.MTextContent || mleader.MText is null)
+                if (mleader.ContentType != ContentType.MTextContent)
                 {
                     throw new InvalidOperationException("该多重引线不包含可写 MText 内容。");
                 }
-                var leaderMt = mleader.MText;
-                var prevLeaderWidth = leaderMt.Width;
-                leaderMt.Contents = content;
-                if (prevLeaderWidth > 0.01) leaderMt.Width = prevLeaderWidth;
-                mleader.MText = leaderMt;
+                using (var leaderMt = mleader.MText)
+                {
+                    if (leaderMt is null)
+                    {
+                        throw new InvalidOperationException("该多重引线不包含可写 MText 内容。");
+                    }
+                    var prevLeaderWidth = leaderMt.Width;
+                    leaderMt.Contents = content;
+                    if (prevLeaderWidth > 0.01) leaderMt.Width = prevLeaderWidth;
+                    mleader.MText = leaderMt;
+                }
                 mleader.RecordGraphicsModified(true);
-                return mleader.MText?.Contents ?? content;
+                using (var verifyLeaderMt = mleader.MText)
+                {
+                    return verifyLeaderMt?.Contents ?? content;
+                }
 
             case Dimension dim:
                 dim.DimensionText = content;
@@ -709,6 +964,44 @@ public static class TranslationHistoryApplier
             default:
                 throw new InvalidOperationException("目标对象不是可写文字实体。");
         }
+    }
+
+    private static bool IsFingerprintMismatch(Document document, string? expectedFingerprintGuid)
+    {
+        var expected = (expectedFingerprintGuid ?? string.Empty).Trim().Trim('{', '}');
+        if (string.IsNullOrWhiteSpace(expected)) return false;
+
+        try
+        {
+            var actual = (document.Database.FingerprintGuid ?? string.Empty).Trim().Trim('{', '}');
+            if (string.IsNullOrWhiteSpace(actual)) return false;
+            return !string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void MarkOwnerBlockReferencesModified(Transaction tx, ObjectId ownerId)
+    {
+        if (!ownerId.IsValid || ownerId.IsErased) return;
+        try
+        {
+            if (tx.GetObject(ownerId, OpenMode.ForRead, false) is not BlockTableRecord btr || btr.IsLayout)
+            {
+                return;
+            }
+            foreach (ObjectId refId in btr.GetBlockReferenceIds(true, false))
+            {
+                if (!refId.IsValid || refId.IsErased) continue;
+                if (tx.GetObject(refId, OpenMode.ForWrite, false) is BlockReference br)
+                {
+                    br.RecordGraphicsModified(true);
+                }
+            }
+        }
+        catch { }
     }
 
     private static void ApplyLayerStyleColor(
@@ -767,28 +1060,6 @@ public static class TranslationHistoryApplier
             }
         }
         return ids;
-    }
-
-    private static void ZoomToExtents(Autodesk.AutoCAD.EditorInput.Editor editor, Extents3d extents)
-    {
-        using var view = editor.GetCurrentView();
-        var wcsToDcs = Matrix3d.PlaneToWorld(view.ViewDirection)
-            .PreMultiplyBy(Matrix3d.Displacement(view.Target - Point3d.Origin))
-            .PreMultiplyBy(Matrix3d.Rotation(-view.ViewTwist, view.ViewDirection, view.Target))
-            .Inverse();
-
-        var dcsExt = extents;
-        dcsExt.TransformBy(wcsToDcs);
-        var width = Math.Max(1.0, dcsExt.MaxPoint.X - dcsExt.MinPoint.X);
-        var height = Math.Max(1.0, dcsExt.MaxPoint.Y - dcsExt.MinPoint.Y);
-        var center = new Point2d(
-            (dcsExt.MinPoint.X + dcsExt.MaxPoint.X) * 0.5,
-            (dcsExt.MinPoint.Y + dcsExt.MaxPoint.Y) * 0.5);
-
-        view.CenterPoint = center;
-        view.Width = Math.Max(1.0, Math.Max(width * 2.8, height * 8.0));
-        view.Height = Math.Max(1.0, Math.Max(height * 6.0, width * 0.6));
-        editor.SetCurrentView(view);
     }
 
     private static bool TryResolveHandle(Database database, string? handleHex, out ObjectId objectId)

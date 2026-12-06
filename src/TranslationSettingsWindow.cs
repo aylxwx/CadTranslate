@@ -1,4 +1,5 @@
 using Autodesk.Windows;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -21,6 +22,8 @@ public sealed class TranslationSettingsWindow : Window
     private readonly Button _testConnectionButton;
     private readonly Border _testResultBanner = new();
     private readonly TextBlock _testResultText = new();
+    private readonly Border _offlineNoticeCard = new();
+    private readonly ComboBox _offlinePolicyCombo = new();
 
     private readonly TextBlock _currentLanguageBadgeText = new();
     private readonly ComboBox _discipline = new();
@@ -36,6 +39,7 @@ public sealed class TranslationSettingsWindow : Window
     private readonly CheckBox _includeMLeaders = new();
     private readonly CheckBox _includeBlockAttributes = new();
     private readonly CheckBox _penetrateBlockDefinitions = new();
+    private readonly CheckBox _clonePenetratedBlocksLocally = new();
     private readonly CheckBox _includeDimensions = new();
     private readonly TextBox _protectedKeywords = new();
 
@@ -192,21 +196,26 @@ public sealed class TranslationSettingsWindow : Window
         chips.Children.Add(UiTheme.ChipButton("OpenAI", (_, _) => ApplyPreset("openai-compatible", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini")));
         chips.Children.Add(UiTheme.ChipButton("阿里云百炼 (Qwen)", (_, _) => ApplyPreset("openai-compatible", "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", "qwen-plus")));
         chips.Children.Add(UiTheme.ChipButton("硅基流动", (_, _) => ApplyPreset("openai-compatible", "https://api.siliconflow.cn/v1/chat/completions", "Qwen/Qwen2.5-32B-Instruct")));
-        chips.Children.Add(UiTheme.ChipButton("本地 Ollama", (_, _) => ApplyPreset("openai-compatible", "http://127.0.0.1:11434/v1/chat/completions", "qwen2.5:14b")));
         chips.Children.Add(UiTheme.ChipButton("自定义 REST", (_, _) => ApplyPreset("rest", "https://translate.example.internal/api/translate", "")));
+        chips.Children.Add(UiTheme.ChipButton("非AI翻译 [灰度]", (_, _) => ApplyNonAiPreset()));
         presetPanel.Children.Add(chips);
         stack.Children.Add(UiTheme.Card(presetPanel, new Thickness(16)));
         stack.Children.Add(new Border { Height = 12 });
 
         // 接口与认证表单（API Key 位于模型名称上方，模型名称支持自动获取下拉选择 + 手动输入）
         var formPanel = new StackPanel();
-        formPanel.Children.Add(SectionHeader("接口与认证", "先配置 API 地址与 API Key，再自动获取并下拉选择模型名称（同时支持随时手动输入）。"));
+        formPanel.Children.Add(SectionHeader("接口与认证", "先配置 API 地址与 API Key，再自动获取并下拉选择模型名称（同时支持随时手动输入）；或切换「非AI翻译 [灰度]」免 API 使用纯词库模式。"));
         var form = CreateForm(5);
 
-        _providerType.Items.Add(new ComboBoxItem { Content = "OpenAI Compatible（推荐）", Tag = "openai-compatible" });
-        _providerType.Items.Add(new ComboBoxItem { Content = "自定义 REST 中转接口", Tag = "rest" });
+        _providerType.Items.Add(new ComboBoxItem { Content = "OpenAI Compatible（推荐：支持长句与全语种）", Tag = ProviderTypes.OpenAiCompatible });
+        _providerType.Items.Add(new ComboBoxItem { Content = "自定义 REST 中转接口", Tag = ProviderTypes.Rest });
+        _providerType.Items.Add(new ComboBoxItem { Content = "非AI翻译 [灰度]（纯词库与独立英文词库，支持中英互译，不支持长句）", Tag = ProviderTypes.LocalOffline });
         _providerType.Height = 34;
-        _providerType.SelectionChanged += (_, _) => UpdateProviderUi();
+        _providerType.SelectionChanged += (_, _) =>
+        {
+            UpdateProviderUi();
+            UpdateEndpointBadge();
+        };
 
         ConfigureTextInput(_endpoint);
         _endpoint.TextChanged += (_, _) => UpdateEndpointBadge();
@@ -318,6 +327,50 @@ public sealed class TranslationSettingsWindow : Window
         AddRow(form, 4, "连通性验证", testRow);
 
         formPanel.Children.Add(form);
+
+        // 非AI翻译 [灰度] 专属说明与降级策略卡片（仅选中 local-offline 时显示）
+        var offlineStack = new StackPanel();
+        offlineStack.Children.Add(new TextBlock
+        {
+            Text = "非AI翻译 [灰度] — 纯词库引擎说明（零 API / 不污染专业词库）",
+            FontWeight = FontWeights.SemiBold,
+            Foreground = UiTheme.AccentText,
+            FontSize = 13
+        });
+        offlineStack.Children.Add(new TextBlock
+        {
+            Text = $"• 免 API Key、免勾选在线发送权限，0ms 响应；内置独立英文词库（{NonAiEnglishDictionary.Instance.EntryCount:N0} 条）与专业工程词库物理隔离，绝不污染专业词库。\n" +
+                   "• 支持中英互译，适用于房间名、图签、门窗表、设备材料表与常见工程短标注；明确不支持复杂长句/施工总说明翻译（长句及其他语种请切回 AI 大模型接口）。",
+            Foreground = UiTheme.TextSecondary,
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 10)
+        });
+        _offlinePolicyCombo.Height = 34;
+        _offlinePolicyCombo.Items.Add(new ComboBoxItem { Content = OfflineUnmatchedPolicies.GetDisplayName(OfflineUnmatchedPolicies.SkipSafe), Tag = OfflineUnmatchedPolicies.SkipSafe });
+        _offlinePolicyCombo.Items.Add(new ComboBoxItem { Content = OfflineUnmatchedPolicies.GetDisplayName(OfflineUnmatchedPolicies.PreviewDraft), Tag = OfflineUnmatchedPolicies.PreviewDraft });
+        var policyRow = new DockPanel();
+        policyRow.Children.Add(new TextBlock
+        {
+            Text = "未完整命中策略：",
+            VerticalAlignment = VerticalAlignment.Center,
+            FontWeight = FontWeights.Medium,
+            Foreground = UiTheme.TextPrimary,
+            Margin = new Thickness(0, 0, 10, 0)
+        });
+        policyRow.Children.Add(_offlinePolicyCombo);
+        offlineStack.Children.Add(policyRow);
+
+        _offlineNoticeCard.Background = UiTheme.AccentSoft;
+        _offlineNoticeCard.BorderBrush = UiTheme.Accent;
+        _offlineNoticeCard.BorderThickness = new Thickness(1);
+        _offlineNoticeCard.CornerRadius = new CornerRadius(8);
+        _offlineNoticeCard.Padding = new Thickness(14, 10, 14, 12);
+        _offlineNoticeCard.Margin = new Thickness(0, 6, 0, 0);
+        _offlineNoticeCard.Child = offlineStack;
+        _offlineNoticeCard.Visibility = Visibility.Collapsed;
+        formPanel.Children.Add(_offlineNoticeCard);
+
         stack.Children.Add(UiTheme.Card(formPanel, new Thickness(16)));
         return stack;
     }
@@ -404,6 +457,8 @@ public sealed class TranslationSettingsWindow : Window
         _includeBlockAttributes.Margin = new Thickness(0, 0, 16, 6);
         _penetrateBlockDefinitions.Content = "免炸块穿透图块定义内部文字（自动跳过外部参照 Xref）";
         _penetrateBlockDefinitions.Margin = new Thickness(0, 0, 16, 6);
+        _clonePenetratedBlocksLocally.Content = "穿透图块时仅局部克隆所选实例（安全隔离：不改动全图未选中的同名图块）";
+        _clonePenetratedBlocksLocally.Margin = new Thickness(0, 0, 16, 6);
         _includeDimensions.Content = "标注附注 (Dimension 替代文字)";
         _includeDimensions.Margin = new Thickness(0, 0, 16, 6);
         _skipNonTranslatableCodes.Content = "智能跳过纯编号/标高/尺寸/配筋代号（如 DN150、C30、±0.000）";
@@ -411,6 +466,7 @@ public sealed class TranslationSettingsWindow : Window
         scopePanel.Children.Add(_includeMLeaders);
         scopePanel.Children.Add(_includeBlockAttributes);
         scopePanel.Children.Add(_penetrateBlockDefinitions);
+        scopePanel.Children.Add(_clonePenetratedBlocksLocally);
         scopePanel.Children.Add(_includeDimensions);
         scopePanel.Children.Add(_skipNonTranslatableCodes);
 
@@ -594,6 +650,14 @@ public sealed class TranslationSettingsWindow : Window
         return border;
     }
 
+    private void ApplyNonAiPreset()
+    {
+        SelectComboTag(_providerType, ProviderTypes.LocalOffline);
+        UpdateProviderUi();
+        UpdateEndpointBadge();
+        SetTestBanner("已切换为「非AI翻译 [灰度]」模式（支持中英互译，不支持长句），点击“验证词库”可即时试译，保存即生效。", StatusKind.Info);
+    }
+
     private void ApplyPreset(string type, string endpoint, string model)
     {
         SelectComboTag(_providerType, type);
@@ -769,6 +833,7 @@ public sealed class TranslationSettingsWindow : Window
         _probeCts?.Cancel();
         _probeCts?.Dispose();
         _probeCts = new CancellationTokenSource();
+        var ct = _probeCts.Token;
 
         _testConnectionButton.IsEnabled = false;
         _testConnectionButton.Content = "测试中...";
@@ -781,17 +846,28 @@ public sealed class TranslationSettingsWindow : Window
                 ? string.Empty
                 : (!string.IsNullOrWhiteSpace(apiKeyInput) ? apiKeyInput : null);
 
-            var result = await RestTranslationProvider.TestConnectionAsync(draft!, overrideKey, _probeCts.Token);
+            var result = await RestTranslationProvider.TestConnectionAsync(draft!, overrideKey, ct);
+            if (ct.IsCancellationRequested || !IsLoaded) return;
             SetTestBanner(result.Message, result.Success ? StatusKind.Success : StatusKind.Error);
+        }
+        catch (OperationCanceledException)
+        {
+            // 窗口关闭或新探测已替代当前请求
         }
         catch (Exception ex)
         {
-            SetTestBanner("测试异常：" + ex.Message, StatusKind.Error);
+            if (!ct.IsCancellationRequested && IsLoaded)
+            {
+                SetTestBanner("测试异常：" + ex.Message, StatusKind.Error);
+            }
         }
         finally
         {
-            _testConnectionButton.IsEnabled = true;
-            _testConnectionButton.Content = "测试连接";
+            if (!ct.IsCancellationRequested && IsLoaded)
+            {
+                _testConnectionButton.IsEnabled = true;
+                _testConnectionButton.Content = ProviderTypes.IsLocalOffline(GetComboTag(_providerType)) ? "验证词库" : "测试连接";
+            }
         }
     }
 
@@ -805,10 +881,22 @@ public sealed class TranslationSettingsWindow : Window
 
     private void UpdateProviderUi()
     {
-        var isOpenAi = string.Equals(GetComboTag(_providerType), "openai-compatible", StringComparison.OrdinalIgnoreCase);
+        var type = GetComboTag(_providerType);
+        var isNonAi = ProviderTypes.IsLocalOffline(type);
+        var isOpenAi = !isNonAi && string.Equals(type, ProviderTypes.OpenAiCompatible, StringComparison.OrdinalIgnoreCase);
+
+        _endpoint.IsEnabled = !isNonAi;
+        _endpoint.Opacity = isNonAi ? 0.50 : 1.0;
+        _apiKey.IsEnabled = !isNonAi;
+        _apiKey.Opacity = isNonAi ? 0.50 : 1.0;
+        _apiKeyVisible.IsEnabled = !isNonAi;
+        _toggleKeyButton.IsEnabled = !isNonAi;
+
         _modelCombo.IsEnabled = isOpenAi;
-        _modelCombo.Opacity = isOpenAi ? 1 : 0.55;
+        _modelCombo.Opacity = isOpenAi ? 1 : 0.50;
         _fetchModelsButton.IsEnabled = isOpenAi;
+        _offlineNoticeCard.Visibility = isNonAi ? Visibility.Visible : Visibility.Collapsed;
+        _testConnectionButton.Content = isNonAi ? "验证词库" : "测试连接";
     }
 
     private void UpdateLanguageBadge()
@@ -818,6 +906,15 @@ public sealed class TranslationSettingsWindow : Window
 
     private void UpdateEndpointBadge()
     {
+        if (ProviderTypes.IsLocalOffline(GetComboTag(_providerType)))
+        {
+            var (fg, bg) = UiTheme.ResolveStatusColors(StatusKind.Info);
+            _endpointSchemeBadge.Background = bg;
+            _endpointSchemeText.Foreground = fg;
+            _endpointSchemeText.Text = "非AI [灰度]";
+            return;
+        }
+
         var raw = _endpoint.Text.Trim();
         if (Uri.TryCreate(raw, UriKind.Absolute, out var uri))
         {
@@ -847,7 +944,8 @@ public sealed class TranslationSettingsWindow : Window
 
     private void Populate(AppSettings settings)
     {
-        SelectComboTag(_providerType, settings.Provider.Type);
+        SelectComboTag(_providerType, ProviderTypes.Normalize(settings.Provider.Type));
+        SelectComboTag(_offlinePolicyCombo, OfflineUnmatchedPolicies.Normalize(settings.Translation.OfflineUnmatchedPolicy));
         _endpoint.Text = settings.Provider.Endpoint;
         _apiKey.Password = ApiKeyStore.Read(settings.Provider.ApiKeyEnvironmentVariable) ?? string.Empty;
         EnsureModelItemAndSelect(settings.Provider.Model);
@@ -866,23 +964,24 @@ public sealed class TranslationSettingsWindow : Window
         _includeMLeaders.IsChecked = settings.Translation.IncludeMLeaders;
         _includeBlockAttributes.IsChecked = settings.Translation.IncludeBlockAttributes;
         _penetrateBlockDefinitions.IsChecked = settings.Translation.PenetrateBlockDefinitions;
+        _clonePenetratedBlocksLocally.IsChecked = settings.Translation.ClonePenetratedBlocksLocally;
         _includeDimensions.IsChecked = settings.Translation.IncludeDimensions;
         _protectedKeywords.Text = settings.Translation.ProtectedKeywords ?? string.Empty;
 
-        _timeoutSeconds.Text = settings.Provider.TimeoutSeconds.ToString();
-        _batchSize.Text = Math.Max(1, Math.Min(30, settings.Translation.BatchSize)).ToString();
-        _maxConcurrentRequests.Text = Math.Max(1, Math.Min(8, settings.Translation.MaxConcurrentRequests)).ToString();
+        _timeoutSeconds.Text = settings.Provider.TimeoutSeconds.ToString(CultureInfo.InvariantCulture);
+        _batchSize.Text = Math.Max(1, Math.Min(30, settings.Translation.BatchSize)).ToString(CultureInfo.InvariantCulture);
+        _maxConcurrentRequests.Text = Math.Max(1, Math.Min(8, settings.Translation.MaxConcurrentRequests)).ToString(CultureInfo.InvariantCulture);
         var heightSummary = TextStyleAdjustCalculator.FormatSummary(settings.Layout);
         _currentHeightModeText.Text = TextStyleAdjustCalculator.IsAutoFitMode(settings.Layout)
             ? $"{heightSummary} — 下方自适应压缩参数生效中"
             : $"{heightSummary} — 已锁定字高（切回“防重叠自适应”后下方压缩参数生效）";
         _detectPseudoTableCells.IsChecked = settings.Layout.DetectPseudoTableCells;
         _offsetTranslatedLayerVertically.IsChecked = settings.Layout.OffsetTranslatedLayerVertically;
-        _dbTextMinWidthFactor.Text = settings.Layout.DbTextMinimumWidthFactorScale.ToString("0.00");
-        _dbTextMinScale.Text = settings.Layout.DbTextMinimumScale.ToString("0.00");
-        _tableMinScale.Text = settings.Layout.TableMinimumTextScale.ToString("0.00");
+        _dbTextMinWidthFactor.Text = settings.Layout.DbTextMinimumWidthFactorScale.ToString("0.00", CultureInfo.InvariantCulture);
+        _dbTextMinScale.Text = settings.Layout.DbTextMinimumScale.ToString("0.00", CultureInfo.InvariantCulture);
+        _tableMinScale.Text = settings.Layout.TableMinimumTextScale.ToString("0.00", CultureInfo.InvariantCulture);
         _tableAllowExpansion.IsChecked = settings.Layout.TableAllowExpansion;
-        _tableMaxRowRatio.Text = settings.Layout.TableMaxRowExpansionRatio.ToString("0.00");
+        _tableMaxRowRatio.Text = settings.Layout.TableMaxRowExpansionRatio.ToString("0.00", CultureInfo.InvariantCulture);
 
         _showProgressWindow.IsChecked = settings.Translation.ShowProgressWindow;
         _previewBeforeApply.IsChecked = settings.Translation.PreviewBeforeApply;
@@ -892,52 +991,56 @@ public sealed class TranslationSettingsWindow : Window
     private bool TryBuildDraftSettings(out AppSettings? result)
     {
         result = null;
-        var providerType = GetComboTag(_providerType);
+        var providerType = ProviderTypes.Normalize(GetComboTag(_providerType));
+        var isNonAi = ProviderTypes.IsLocalOffline(providerType);
         var endpoint = _endpoint.Text.Trim();
         var model = _modelCombo.Text.Trim();
 
-        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
+        if (!isNonAi)
         {
-            ShowValidation("请输入有效的 http:// 或 https:// API 地址。", _endpoint);
-            return false;
+            if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
+            {
+                ShowValidation("请输入有效的 http:// 或 https:// API 地址。", _endpoint);
+                return false;
+            }
+            if (string.Equals(providerType, ProviderTypes.OpenAiCompatible, StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(model))
+            {
+                ShowValidation("OpenAI Compatible 模式请下拉选择或手动填写模型名称。", _modelCombo);
+                return false;
+            }
         }
-        if (string.Equals(providerType, "openai-compatible", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(model))
-        {
-            ShowValidation("OpenAI Compatible 模式请下拉选择或手动填写模型名称。", _modelCombo);
-            return false;
-        }
-        if (!int.TryParse(_timeoutSeconds.Text.Trim(), out var timeout) || timeout is < 10 or > 600)
+        if (!int.TryParse(_timeoutSeconds.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var timeout) || timeout is < 10 or > 600)
         {
             ShowValidation("超时必须是 10 至 600 秒之间的整数。", _timeoutSeconds);
             return false;
         }
-        if (!int.TryParse(_batchSize.Text.Trim(), out var batchSize) || batchSize is < 1 or > 30)
+        if (!int.TryParse(_batchSize.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var batchSize) || batchSize is < 1 or > 30)
         {
             ShowValidation("每批条数必须是 1 至 30 之间的整数。", _batchSize);
             return false;
         }
-        if (!int.TryParse(_maxConcurrentRequests.Text.Trim(), out var maxConcurrent) || maxConcurrent is < 1 or > 8)
+        if (!int.TryParse(_maxConcurrentRequests.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var maxConcurrent) || maxConcurrent is < 1 or > 8)
         {
             ShowValidation("并发请求数必须是 1 至 8 之间的整数。", _maxConcurrentRequests);
             return false;
         }
-        if (!double.TryParse(_dbTextMinWidthFactor.Text.Trim(), out var minWidthFactor) || minWidthFactor is < 0.50 or > 1.0)
+        if (!TryParseDecimalCompat(_dbTextMinWidthFactor.Text, out var minWidthFactor) || minWidthFactor is < 0.50 or > 1.0)
         {
             ShowValidation("单行宽度压缩下限必须在 0.50 至 1.00 之间。", _dbTextMinWidthFactor);
             return false;
         }
-        if (!double.TryParse(_dbTextMinScale.Text.Trim(), out var dbMinScale) || dbMinScale is < 0.48 or > 1.0)
+        if (!TryParseDecimalCompat(_dbTextMinScale.Text, out var dbMinScale) || dbMinScale is < 0.48 or > 1.0)
         {
             ShowValidation("单行字号缩放下限必须在 0.48 至 1.00 之间。", _dbTextMinScale);
             return false;
         }
-        if (!double.TryParse(_tableMinScale.Text.Trim(), out var tableMinScale) || tableMinScale is < 0.45 or > 1.0)
+        if (!TryParseDecimalCompat(_tableMinScale.Text, out var tableMinScale) || tableMinScale is < 0.45 or > 1.0)
         {
             ShowValidation("表格字号缩放下限必须在 0.45 至 1.00 之间。", _tableMinScale);
             return false;
         }
-        if (!double.TryParse(_tableMaxRowRatio.Text.Trim(), out var tableMaxRowRatio) || tableMaxRowRatio is < 1.0 or > 4.0)
+        if (!TryParseDecimalCompat(_tableMaxRowRatio.Text, out var tableMaxRowRatio) || tableMaxRowRatio is < 1.0 or > 4.0)
         {
             ShowValidation("表格最大行高倍率必须在 1.00 至 4.00 之间。", _tableMaxRowRatio);
             return false;
@@ -945,11 +1048,17 @@ public sealed class TranslationSettingsWindow : Window
 
         var latestLayout = AppSettings.Load().Layout;
         var glossaryMode = GetComboTag(_glossaryMode);
+        var lastAiType = !isNonAi
+            ? providerType
+            : (!string.IsNullOrWhiteSpace(_settings.Provider.LastAiProviderType) && !ProviderTypes.IsLocalOffline(_settings.Provider.LastAiProviderType)
+                ? _settings.Provider.LastAiProviderType
+                : ProviderTypes.OpenAiCompatible);
         result = new AppSettings
         {
             Provider = new ProviderSettings
             {
                 Type = providerType,
+                LastAiProviderType = lastAiType,
                 Endpoint = endpoint,
                 Model = model,
                 ApiKeyEnvironmentVariable = _settings.Provider.ApiKeyEnvironmentVariable,
@@ -977,14 +1086,16 @@ public sealed class TranslationSettingsWindow : Window
                 IncludeMLeaders = _includeMLeaders.IsChecked == true,
                 IncludeBlockAttributes = _includeBlockAttributes.IsChecked == true,
                 PenetrateBlockDefinitions = _penetrateBlockDefinitions.IsChecked == true,
+                ClonePenetratedBlocksLocally = _clonePenetratedBlocksLocally.IsChecked == true,
                 ProtectedKeywords = (_protectedKeywords.Text ?? string.Empty).Trim(),
+                OfflineUnmatchedPolicy = OfflineUnmatchedPolicies.Normalize(GetComboTag(_offlinePolicyCombo)),
                 IncludeDimensions = _includeDimensions.IsChecked == true,
                 ShowProgressWindow = _showProgressWindow.IsChecked == true,
                 PreviewBeforeApply = _previewBeforeApply.IsChecked == true
             },
             Layout = new LayoutSettings
             {
-                EnableNormalTextAutoFit = TextStyleAdjustCalculator.IsAutoFitMode(latestLayout) || _settings.Layout.EnableNormalTextAutoFit,
+                EnableNormalTextAutoFit = TextStyleAdjustCalculator.IsAutoFitMode(latestLayout),
                 DetectPseudoTableCells = _detectPseudoTableCells.IsChecked == true,
                 BilingualTranslatedLayerColorIndex = _settings.Layout.BilingualTranslatedLayerColorIndex,
                 OffsetTranslatedLayerVertically = _offsetTranslatedLayerVertically.IsChecked == true,
@@ -1132,6 +1243,12 @@ public sealed class TranslationSettingsWindow : Window
     {
         MessageBox.Show(this, message, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
         focusTarget?.Focus();
+    }
+
+    private static bool TryParseDecimalCompat(string? text, out double value)
+    {
+        var raw = (text ?? string.Empty).Trim().Replace(',', '.');
+        return double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
     }
 
     private void FitToWorkArea()

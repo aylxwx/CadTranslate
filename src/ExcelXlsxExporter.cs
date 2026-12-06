@@ -86,7 +86,7 @@ public static class ExcelXlsxExporter
         }
 
         var safeSheetName = SanitizeSheetName(sheetName);
-        var tempPath = filePath + ".tmp";
+        var tempPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
         try
         {
             using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -490,7 +490,7 @@ public static class ExcelXlsxExporter
             {
                 continue;
             }
-            if (ch == '\t' || ch == '\n' || ch >= 0x20)
+            if (ch == '\t' || ch == '\n' || (ch >= 0x20 && ch <= 0xFFFD))
             {
                 sb.Append(ch);
             }
@@ -506,6 +506,7 @@ public static class ExcelXlsxExporter
         foreach (var ch in raw)
         {
             if (sb.Length >= 31) break;
+            if (ch < 0x20 || ch >= 0xFFFE || char.IsSurrogate(ch)) continue;
             sb.Append(Array.IndexOf(invalid, ch) >= 0 ? '_' : ch);
         }
         var result = sb.ToString().Trim('\'');

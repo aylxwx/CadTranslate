@@ -36,8 +36,15 @@ internal static class Program
                 }
                 return 0;
             }
-            catch
+            catch (Exception ex)
             {
+                try
+                {
+                    var logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "CadTranslate-Setup.log");
+                    var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] Silent {(uninstall ? "uninstall" : "install")} failed: {ex}{Environment.NewLine}";
+                    System.IO.File.AppendAllText(logPath, line);
+                }
+                catch { }
                 return 1;
             }
         }

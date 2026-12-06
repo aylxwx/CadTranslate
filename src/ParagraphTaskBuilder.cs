@@ -9,7 +9,6 @@ namespace CadTranslate;
 /// </summary>
 public sealed class ParagraphTaskBuilder
 {
-    private const double MinimumLineTolerance = 1.5;
     private const int MaxSourceCharactersPerRequest = 2000;
     private const int MaxParagraphContextCharacters = 3200;
 
@@ -22,8 +21,8 @@ public sealed class ParagraphTaskBuilder
             .Select(item =>
             {
                 var info = selector(item);
-                var (minU, maxU, _, maxV) = ParagraphMerger.GetLocalBounds(info);
-                return new ProjectedNode<T>(item, info, minU, maxV, Math.Max(0.01, maxU - minU));
+                var (minU, maxU, minV, maxV) = ParagraphMerger.GetLocalBounds(info);
+                return new ProjectedNode<T>(item, info, minU, minV, maxV, Math.Max(0.01, maxU - minU));
             })
             .OrderByDescending(x => x.V)
             .ThenBy(x => x.U)
@@ -40,10 +39,14 @@ public sealed class ParagraphTaskBuilder
                 continue;
             }
 
-            var paragraph = new List<ProjectedNode<T>> { seed };
+            // 以 seed.Info.Rotation 为本簇统一参考坐标系，彻底消除大坐标图纸（如测绘/总图）绕原点旋转导致的漂移
+            var refRot = seed.Info.Rotation;
+            var seedInRef = ReprojectNode(seed, refRot);
+            var paragraph = new List<ProjectedNode<T>> { seedInRef };
             var anchor = seed.Info;
-            var h = Math.Max(0.01, anchor.TextHeight);
-            var lineTolerance = Math.Max(MinimumLineTolerance, h * 1.4);
+            var h = Math.Max(0.001, anchor.TextHeight);
+            // 取消硬编码毫米下限（1.5），兼容米制图纸（如 h=0.25m）与紧密行距
+            var lineTolerance = Math.Max(1e-4, h * 0.65);
             // 设计说明模式容忍 1~2 个段间空行；普通模式保持紧凑
             var paragraphGap = mode == TranslationMode.DesignNote
                 ? Math.Max(lineTolerance * 4.0, h * 6.0)
@@ -51,26 +54,29 @@ public sealed class ParagraphTaskBuilder
             var sameLineMaxGap = mode == TranslationMode.DesignNote ? h * 3.0 : h * 2.5;
             var stackedMaxGap = h * 1.5;
 
-            var minV = seed.V;
-            var maxV = seed.V;
-            var minU = seed.U;
-            var maxU = seed.U + seed.EstimatedWidth;
+            // 完整追踪簇的 [clusterMinV, clusterMaxV]（包含多行 MText 底边 MinV），防止多行 MText 下方紧邻文字断链
+            var clusterMinV = seedInRef.MinV;
+            var clusterMaxV = seedInRef.V;
+            var minU = seedInRef.U;
+            var maxU = seedInRef.U + seedInRef.EstimatedWidth;
 
             var expanded = true;
             while (expanded)
             {
                 expanded = false;
-                foreach (var candidate in projected)
+                foreach (var rawCandidate in projected)
                 {
-                    if (consumed.Contains(candidate.Info.Handle) || !IsCompatible(anchor, candidate.Info, mode))
+                    if (consumed.Contains(rawCandidate.Info.Handle) || !IsCompatible(anchor, rawCandidate.Info, mode))
                     {
                         continue;
                     }
 
-                    // 1. 垂直间距检查
-                    var verticalGap = candidate.V < minV
-                        ? minV - candidate.V
-                        : candidate.V > maxV ? candidate.V - maxV : 0;
+                    var candidate = ReprojectNode(rawCandidate, refRot);
+
+                    // 1. 完整垂直区间距检查（支持多行 MText 跨越多行高度）
+                    var verticalGap = candidate.V < clusterMinV
+                        ? clusterMinV - candidate.V
+                        : candidate.MinV > clusterMaxV ? candidate.MinV - clusterMaxV : 0;
                     if (verticalGap > paragraphGap)
                     {
                         continue;
@@ -100,17 +106,21 @@ public sealed class ParagraphTaskBuilder
 
                     paragraph.Add(candidate);
                     consumed.Add(candidate.Info.Handle);
-                    minV = Math.Min(minV, candidate.V);
-                    maxV = Math.Max(maxV, candidate.V);
+                    clusterMinV = Math.Min(clusterMinV, candidate.MinV);
+                    clusterMaxV = Math.Max(clusterMaxV, candidate.V);
                     minU = Math.Min(minU, candidateStartU);
                     maxU = Math.Max(maxU, candidateEndU);
                     expanded = true;
                 }
             }
 
-            foreach (var column in SplitByColumns(paragraph, h))
+            // 按本簇中位字高计算分栏与同行排序容差，避免大字标题拉大容差导致正文两行被压成一行
+            var medianH = ComputeMedianHeight(paragraph, h);
+            var orderLineTol = Math.Max(1e-4, medianH * 0.65);
+
+            foreach (var column in SplitByColumns(paragraph, medianH))
             {
-                var ordered = OrderByReadingLines(column, lineTolerance);
+                var ordered = OrderByReadingLines(column, orderLineTol);
                 var context = LimitContext(string.Join("\n", ordered.Select(x => x.Info.ProtectedText)));
                 clusters.Add(new SpatialCluster<T>(
                     $"C{ordinal++:D4}",
@@ -120,6 +130,22 @@ public sealed class ParagraphTaskBuilder
         }
 
         return clusters;
+    }
+
+    private static ProjectedNode<T> ReprojectNode<T>(ProjectedNode<T> node, double referenceRotation)
+    {
+        if (Math.Abs(node.Info.Rotation - referenceRotation) < 1e-9)
+        {
+            return node;
+        }
+        var (minU, maxU, minV, maxV) = ParagraphMerger.GetLocalBoundsInFrame(node.Info, referenceRotation);
+        return new ProjectedNode<T>(node.Item, node.Info, minU, minV, maxV, Math.Max(0.01, maxU - minU));
+    }
+
+    private static double ComputeMedianHeight<T>(List<ProjectedNode<T>> nodes, double fallback)
+    {
+        var heights = nodes.Select(n => n.Info.TextHeight).Where(x => x > 1e-4).OrderBy(x => x).ToList();
+        return heights.Count == 0 ? fallback : heights[heights.Count / 2];
     }
 
     public IReadOnlyList<ParagraphBatch<T>> Build<T>(
@@ -169,19 +195,26 @@ public sealed class ParagraphTaskBuilder
         var totalMaxU = nodes.Max(n => n.U + n.EstimatedWidth);
         var totalWidth = Math.Max(0.01, totalMaxU - totalMinU);
         var gutterMin = textHeight * 3.5;
-        var rowTolerance = Math.Max(0.5, textHeight * 0.65);
+        var rowTolerance = Math.Max(1e-4, textHeight * 0.65);
 
         var topV = nodes.Max(n => n.V);
         var bottomV = nodes.Min(n => n.V);
         bool AloneInRow(ProjectedNode<T> node) =>
             nodes.Count(o => Math.Abs(o.V - node.V) <= rowTolerance) == 1;
 
-        var headers = nodes
+        // 严格区分顶行通栏大标题与底行通栏页脚，绝不把顶底两行混并成一个跨全页巨型块
+        var topHeaders = nodes
             .Where(n => n.EstimatedWidth > totalWidth * 0.6 &&
-                        (Math.Abs(n.V - topV) <= rowTolerance || Math.Abs(n.V - bottomV) <= rowTolerance) &&
+                        Math.Abs(n.V - topV) <= rowTolerance &&
                         AloneInRow(n))
             .ToList();
-        var rest = nodes.Where(n => !headers.Contains(n)).ToList();
+        var bottomFooters = nodes
+            .Where(n => !topHeaders.Contains(n) &&
+                        n.EstimatedWidth > totalWidth * 0.6 &&
+                        Math.Abs(n.V - bottomV) <= rowTolerance &&
+                        AloneInRow(n))
+            .ToList();
+        var rest = nodes.Where(n => !topHeaders.Contains(n) && !bottomFooters.Contains(n)).ToList();
         if (rest.Count == 0)
         {
             return single;
@@ -207,20 +240,26 @@ public sealed class ParagraphTaskBuilder
 
         if (groups.Count > 1)
         {
-            if (headers.Count > 0)
-            {
-                groups.Insert(0, headers);
-            }
+            if (topHeaders.Count > 0) groups.Insert(0, topHeaders);
+            if (bottomFooters.Count > 0) groups.Add(bottomFooters);
             return groups;
         }
 
-        if (headers.Count > 0)
+        var hasWideBanner = false;
+        var restWidth = rest.Max(n => n.U + n.EstimatedWidth) - rest.Min(n => n.U);
+        if ((topHeaders.Count > 0 && topHeaders.Max(h => h.EstimatedWidth) > restWidth * 1.8) ||
+            (bottomFooters.Count > 0 && bottomFooters.Max(h => h.EstimatedWidth) > restWidth * 1.8))
         {
-            var restWidth = rest.Max(n => n.U + n.EstimatedWidth) - rest.Min(n => n.U);
-            if (headers.Max(h => h.EstimatedWidth) > restWidth * 1.8)
-            {
-                return new List<List<ProjectedNode<T>>> { headers, rest };
-            }
+            hasWideBanner = true;
+        }
+
+        if (hasWideBanner)
+        {
+            var res = new List<List<ProjectedNode<T>>>();
+            if (topHeaders.Count > 0) res.Add(topHeaders);
+            res.Add(rest);
+            if (bottomFooters.Count > 0) res.Add(bottomFooters);
+            return res;
         }
 
         return single;
@@ -356,7 +395,7 @@ public sealed class ParagraphTaskBuilder
         return diff;
     }
 
-    private sealed record ProjectedNode<T>(T Item, TextSpatialInfo Info, double U, double V, double EstimatedWidth);
+    private sealed record ProjectedNode<T>(T Item, TextSpatialInfo Info, double U, double MinV, double V, double EstimatedWidth);
 }
 
 public sealed record SpatialCluster<T>(

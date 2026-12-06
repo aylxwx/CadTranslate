@@ -12,15 +12,20 @@ namespace CadTranslate;
 /// </summary>
 public static class DrawingStandardFormatter
 {
-    // 匹配 AutoCAD 控制码，使其在大小写和标点规范化期间 100% 不可变
-    private static readonly Regex CadControlCodeRegex = new(
-        @"\\(?:[fFHWTQACpSoO][^;]*;|[PLlO~\\{}]|U\+[0-9A-Fa-f]{4})|%%(?:[cCdDpPuUoO]|13[0-9])|<>|[{}]",
+    // 匹配 AutoCAD MText 完整控制码（严格区分带分号参数码 \A\C\F\H\p\Q\S\T\W 与无分号开关码 \P\N\L\l\O\o\K\k\~，防止美标全大写把 \h0.8x; 或 \o/\k 改坏）
+    private static readonly Regex MTextControlCodeRegex = new(
+        @"\\\\|\\\{|\\\}|\\[Uu]\+[0-9A-Fa-f]{4}|\\[Mm]\+[1-5][0-9A-Fa-f]{4}|\\(?:[AaCcFfHhQqSsTtWw]|p)[^;{}]*;|\\[PNLlOoKk~]|%%(?:[cCdDpPoOuUkK]|[0-9]{3})|<>|[{}]",
+        RegexOptions.Compiled);
+
+    // 单行 DBText / 属性仅保护 %% 符号与 \U+/\M+ 编码，不把普通花括号或字面反斜杠当作 MText 控制码
+    private static readonly Regex PlainControlCodeRegex = new(
+        @"\\[Uu]\+[0-9A-Fa-f]{4}|\\[Mm]\+[1-5][0-9A-Fa-f]{4}|%%(?:[cCdDpPoOuUkK]|[0-9]{3})",
         RegexOptions.Compiled);
 
     // 匹配需要严格保护法定大小写的 SI 与工程单位/力学符号（美标 ALL CAPS 绝不能把 mm 变成 MM 或把 kN/m² 变成 KN/M²；
-    // 与普通英文单词同形的单位如 in/min/bar/ft/m/s/h/t 仅在紧跟数字后才保护，避免把 "Verify in field" 变成 "VERIFY in FIELD"）
+    // 允许行首或冒号后出现明确 SI 单位如 "UNIT:kPa"、"\Pmm"）
     private static readonly Regex ProtectedUnitTokenRegex = new(
-        @"(?<=[\d\s/×xX\-\(\)])(?:m[²³23]/h|m[²³23]/s|m[²³23]|kN/m[²³23]|N/mm[²2]|kN·m|kN\.m|L/s|L/min|kg/m[²³23]|mm|cm|km|kPa|MPa|GPa|kN|kVA|kVar|kWh|kW|MHz|kHz|Hz|dBA|dB|kg|mg|psi|ksi|psf|pcf|ppm|rpm|c/c)(?![A-Za-z])|" +
+        @"(?<=^|[\d\s/×xX\-\(\):])(?:m[²³23]/h|m[²³23]/s|m[²³23]|kN/m[²³23]|N/mm[²2]|kN·m|kN\.m|L/s|L/min|kg/m[²³23]|mm|cm|km|kPa|MPa|GPa|kN|kVA|kVar|kWh|kW|MHz|kHz|Hz|dBA|dB|kg|mg|psi|ksi|psf|pcf|ppm|rpm|c/c)(?![A-Za-z])|" +
         @"(?<=\d\s*)(?:Pa|bar|min|sec|ft|in|lb|lbs|m|s|h|g|t)(?![A-Za-z0-9])|" +
         @"\b(?:pH|f'c|f'y|fck|fyk|fy|fc|ftk|dBA|dB|c/c)\b",
         RegexOptions.Compiled);
@@ -51,16 +56,11 @@ public static class DrawingStandardFormatter
         }
 
         // 将控制码切分保护，仅对可见文本段执行排版规范化
+        var controlRegex = isMText ? MTextControlCodeRegex : PlainControlCodeRegex;
         var sb = new StringBuilder(text.Length + 16);
         var cursor = 0;
-        foreach (Match match in CadControlCodeRegex.Matches(text))
+        foreach (Match match in controlRegex.Matches(text))
         {
-            // 对 DBText，花括号 { } 属于普通文本字符，不应按 MText 控制码跳过
-            if (!isMText && (match.Value == "{" || match.Value == "}"))
-            {
-                continue;
-            }
-
             if (match.Index > cursor)
             {
                 var segment = text.Substring(cursor, match.Index - cursor);

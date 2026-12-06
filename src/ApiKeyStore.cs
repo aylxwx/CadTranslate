@@ -54,10 +54,18 @@ public static class ApiKeyStore
         }
 
         var trimmed = value.Trim();
-        var existing = Read(variableName);
         Environment.SetEnvironmentVariable(variableName, trimmed, EnvironmentVariableTarget.Process);
 
-        if (string.Equals(existing, trimmed, StringComparison.Ordinal))
+        // 仅对比注册表已有值（避免进程环境变量同名时跳过持久化至 HKCU\Environment）
+        string? existingReg = null;
+        try
+        {
+            using var readKey = Registry.CurrentUser.OpenSubKey(UserEnvSubKey, writable: false);
+            existingReg = readKey?.GetValue(variableName) as string;
+        }
+        catch { }
+
+        if (string.Equals(existingReg?.Trim(), trimmed, StringComparison.Ordinal))
         {
             return;
         }

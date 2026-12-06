@@ -669,8 +669,8 @@ public sealed class V081FeaturesTests
             var service = new GlossaryService();
             var doc = service.LoadDocument(tempFile);
 
-            Assert.Equal(8, doc.Categories.Count);
-            Assert.True(doc.Terms.Count >= 5900);
+            Assert.Equal(9, doc.Categories.Count);
+            Assert.True(doc.Terms.Count >= 6100);
 
             // 验证中俄专用词条已启用
             var ruTerms = service.ExtractActiveTerms(doc, "zh", "ru");
@@ -1543,9 +1543,10 @@ public sealed class DrawingStandardsTests
             GlossaryService.InvalidateCache();
 
             var merged = svc.LoadDocument(path);
-            Assert.Equal("2026-12-02-standards", merged.BuiltinVersion);
+            Assert.Equal("2026-12-06-rebar", merged.BuiltinVersion);
             Assert.Contains(merged.Categories, c => c.Id == "builtin-7");
             Assert.Contains(merged.Categories, c => c.Id == "builtin-8");
+            Assert.Contains(merged.Categories, c => c.Id == "builtin-9");
             Assert.Contains(merged.Terms, t => t.Id == "user-0001" && t.En == "TongYuan R&D Tower");
 
             // 8列 CSV 导出再导入往返一致
@@ -1914,6 +1915,810 @@ public sealed class V1GrandUpgradeTests
         finally
         {
             try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+        }
+    }
+}
+
+[Collection("GlossaryStaticState")]
+public sealed class NonAiOfflineTranslationTests
+{
+    [Fact]
+    public void NonAiEnglishDictionary_LoadsIsolatedEntriesAndSupportsMorphology_WithoutPollutingProGlossary()
+    {
+        var dict = NonAiEnglishDictionary.Instance;
+        Assert.True(dict.EntryCount >= 40000);
+
+        // 覆盖广泛通用英语词汇（来自独立 MIT ECDICT 词库）+ 复数/词尾还原
+        Assert.True(dict.TryLookupEnglishWordWithMorphology("HOSPITAL", out var hospZh));
+        Assert.Equal("医院", hospZh);
+        Assert.True(dict.TryLookupEnglishWordWithMorphology("Certificate", out var certZh));
+        Assert.Equal("证书", certZh);
+        Assert.True(dict.TryLookupEnglishWordWithMorphology("ROOMS", out var roomZh));
+        Assert.Equal("房间", roomZh);
+        Assert.True(dict.TryLookupEnglishWordWithMorphology("Valves", out var valveZh));
+        Assert.Equal("阀门", valveZh);
+        Assert.True(dict.TryLookupEnglishWordWithMorphology("Installed", out var instZh));
+        Assert.Contains("安装", instZh);
+
+        // 确认专业词库未被独立英文词库污染（专业词库只包含 9 个专业内置分类）
+        var proDoc = new GlossaryService().CreateDefaultDocument();
+        Assert.Equal(9, proDoc.Categories.Count);
+        Assert.True(proDoc.Terms.Count >= 6100);
+        Assert.DoesNotContain(proDoc.Categories, c => c.Id == "nonai-en");
+    }
+
+    [Fact]
+    public async Task LocalOfflineProvider_BypassesApiValidation_AndEnforcesEnglishOnly()
+    {
+        var settings = new AppSettings
+        {
+            Provider = new ProviderSettings
+            {
+                Type = ProviderTypes.LocalOffline,
+                Endpoint = "",
+                Model = "",
+                SourceLanguage = "zh",
+                TargetLanguage = "en"
+            },
+            Privacy = new PrivacySettings { AllowOnlineTranslation = false }
+        };
+
+        // 无需 API Key、无需 Endpoint、无需开启在线发送权限即可通过校验
+        var key = ProviderValidation.ValidateAndGetApiKey(settings, overrideApiKey: null, requireOnlineConsent: true);
+        Assert.Null(key);
+
+        var provider = TranslationProviderFactory.Create(settings);
+        Assert.IsType<LocalOfflineTranslationProvider>(provider);
+
+        // 俄语方向在非AI模式下明确拒绝并给出清晰提示
+        var ruSettings = AppSettings.WithLanguagePair(settings, "zh", "ru");
+        var ruResults = await provider.TranslateAsync(new[] { new TranslationRequestItem("1", "办公室") }, ruSettings, CancellationToken.None);
+        var ruItem = Assert.Single(ruResults);
+        Assert.False(ruItem.Success);
+        Assert.Equal("NON_AI_ENGLISH_ONLY", ruItem.ErrorCode);
+    }
+
+    [Theory]
+    [InlineData("地下二层照明平面图", "zh", "en", DrawingStandards.Gb, "Basement Level 2")]
+    [InlineData("一层平面图", "zh", "en", DrawingStandards.Eu, "Ground Floor")]
+    [InlineData("二层平面图", "zh", "en", DrawingStandards.Eu, "1st Floor")]
+    [InlineData("距地1200mm", "zh", "en", DrawingStandards.Us, "1200mm AFF")]
+    [InlineData("距地1200mm", "zh", "en", DrawingStandards.Eu, "1200mm Above FFL")]
+    [InlineData("甲级防火门 FM1021", "zh", "en", DrawingStandards.Gb, "Class A Fire Door FM1021")]
+    [InlineData("C30防水混凝土", "zh", "en", DrawingStandards.Gb, "C30 Waterproof Concrete")]
+    [InlineData("详见建施-05", "zh", "en", DrawingStandards.Gb, "Arch.-05")]
+    [InlineData("比例 1:100", "zh", "en", DrawingStandards.Gb, "Scale 1:100")]
+    [InlineData("SEE DETAIL A-101", "en", "zh", DrawingStandards.Us, "详见 A-101")]
+    [InlineData("1200mm AFF", "en", "zh", DrawingStandards.Us, "距完成面 1200mm")]
+    [InlineData("1ST FLOOR PLAN", "en", "zh", DrawingStandards.Eu, "二层平面图")]
+    [InlineData("NEW STAINLESS VALVES", "en", "zh", DrawingStandards.Us, "阀门")]
+    [InlineData("NOTES:", "en", "zh", DrawingStandards.Gb, "说明")]
+    [InlineData("DRAWN BY", "en", "zh", DrawingStandards.Gb, "制图")]
+    [InlineData("DRAWING TITLE", "en", "zh", DrawingStandards.Gb, "图纸名称")]
+    [InlineData("CONFERENCE ROOM", "en", "zh", DrawingStandards.Us, "会议室")]
+    [InlineData("NEW PARTITION WALL", "en", "zh", DrawingStandards.Us, "新建隔墙")]
+    [InlineData("Architectural Floor Plan", "en", "zh", DrawingStandards.Gb, "建筑平面图")]
+    [InlineData("VERIFY IN FIELD", "en", "zh", DrawingStandards.Us, "现场核实")]
+    [InlineData("屋顶水箱间", "zh", "en", DrawingStandards.Gb, "Roof Water Tank Room")]
+    [InlineData("消防楼梯间", "zh", "en", DrawingStandards.Gb, "Fire Stairwell")]
+    [InlineData("玻璃隔断", "zh", "en", DrawingStandards.Gb, "Glass Partition")]
+    [InlineData("HOSPITAL", "en", "zh", DrawingStandards.Gb, "医院")]
+    [InlineData("CERTIFICATE", "en", "zh", DrawingStandards.Gb, "证书")]
+    [InlineData("医院", "zh", "en", DrawingStandards.Gb, "Hospital")]
+    [InlineData("电梯", "zh", "en", DrawingStandards.Eu, "LIFT")]
+    [InlineData("电梯", "zh", "en", DrawingStandards.Us, "ELEVATOR")]
+    [InlineData("[[CAD_FMT_0000]]配电室/值班室", "zh", "en", DrawingStandards.Gb, "[[CAD_FMT_0000]]")]
+    public async Task LocalOfflineProvider_TranslatesEngineeringPhrasesAndPreservesFormatTokens(
+        string input,
+        string srcLang,
+        string dstLang,
+        string standard,
+        string expectedSubstring)
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "nonai-tm-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var tempTm = Path.Combine(tempDir, "tm.json");
+        var tempGlossary = Path.Combine(tempDir, "glossary.json");
+        try
+        {
+            var provider = new LocalOfflineTranslationProvider(new GlossaryService(), new TranslationMemoryService(tempTm));
+            var settings = new AppSettings
+            {
+                Provider = new ProviderSettings
+                {
+                    Type = ProviderTypes.LocalOffline,
+                    SourceLanguage = srcLang,
+                    TargetLanguage = dstLang
+                },
+                Translation = new TranslationSettings
+                {
+                    DrawingStandard = standard,
+                    UseTranslationMemory = true
+                },
+                GlossaryPath = tempGlossary
+            };
+
+            var results = await provider.TranslateAsync(new[] { new TranslationRequestItem("T1", input) }, settings, CancellationToken.None);
+            var res = Assert.Single(results);
+            Assert.True(res.Success, $"Expected success for '{input}', got error: {res.ErrorMessage}");
+            Assert.NotNull(res.TranslatedText);
+            Assert.Contains(expectedSubstring, res.TranslatedText!, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+            GlossaryService.InvalidateCache();
+        }
+    }
+
+    [Fact]
+    public async Task LocalOfflineProvider_SafelySkipsFreeformLongSentences_WhileAllowingVerifiedTmAndExactStandardClauses()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "nonai-long-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var tempTm = Path.Combine(tempDir, "tm.json");
+        var tempGlossary = Path.Combine(tempDir, "glossary.json");
+        try
+        {
+            var tm = new TranslationMemoryService(tempTm);
+            var provider = new LocalOfflineTranslationProvider(new GlossaryService(), tm);
+            var settings = new AppSettings
+            {
+                Provider = new ProviderSettings
+                {
+                    Type = ProviderTypes.LocalOffline,
+                    SourceLanguage = "zh",
+                    TargetLanguage = "en"
+                },
+                Translation = new TranslationSettings
+                {
+                    DrawingStandard = DrawingStandards.Gb,
+                    OfflineUnmatchedPolicy = OfflineUnmatchedPolicies.SkipSafe
+                },
+                GlossaryPath = tempGlossary
+            };
+
+            // 1. 自由长句施工说明：非AI翻译明确不支持长句，安全返回未命中跳过（不输出半中半英残句）
+            const string freeformLongNote = "施工过程中如发现管线交叉碰撞，施工单位应当及时通知设计代表现场协调修改并做好隐蔽验收记录。";
+            var longRes = Assert.Single(await provider.TranslateAsync(new[] { new TranslationRequestItem("L1", freeformLongNote) }, settings, CancellationToken.None));
+            Assert.False(longRes.Success);
+            Assert.Equal("NON_AI_UNMATCHED", longRes.ErrorCode);
+
+            // 2. 内置高频标准条文精确命中：直接 0ms 成功译出
+            const string builtinClause = "图中尺寸除标高以米计外，均以毫米计。";
+            var clauseRes = Assert.Single(await provider.TranslateAsync(new[] { new TranslationRequestItem("C1", builtinClause) }, settings, CancellationToken.None));
+            Assert.True(clauseRes.Success);
+            Assert.Contains("millimeters", clauseRes.TranslatedText!, StringComparison.OrdinalIgnoreCase);
+
+            // 3. 人工审定记忆库（TM）中的长句也可 0ms 精确复用
+            tm.RecordBatch(new[] { (freeformLongNote, "Verified TM translation for long note.") }, "zh", "en", DrawingStandards.Gb, isVerified: true);
+            var tmRes = Assert.Single(await provider.TranslateAsync(new[] { new TranslationRequestItem("L2", freeformLongNote) }, settings, CancellationToken.None));
+            Assert.True(tmRes.Success);
+            Assert.Equal("Verified TM translation for long note.", tmRes.TranslatedText);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+            GlossaryService.InvalidateCache();
+        }
+    }
+
+    // ==================== V1.0.2 结构配筋多标准准确转换测试 ====================
+
+    [Theory]
+    [InlineData("%%13212@200", DrawingStandards.Us, true, "%%c12-200 O.C.")]
+    [InlineData("%%13212@200", DrawingStandards.Eu, false, "%%c12-200 c/c")]
+    [InlineData("%%13212@200", DrawingStandards.Gb, false, "%%c12-200 c/c")]
+    [InlineData("%%1308@100/200(2)", DrawingStandards.Us, true, "%%c8-100/200 O.C. (2-LEG)")]
+    [InlineData("%%1308@100/200(2)", DrawingStandards.Us, false, "%%c8-100/200 O.C. (2-leg)")]
+    [InlineData("%%1308@100/200(2)", DrawingStandards.Eu, false, "%%c8-100/200 c/c (2-leg)")]
+    [InlineData("%%13210@100(4)/200(2)", DrawingStandards.Us, true, "%%c10-100(4-LEG)/200(2-LEG) O.C.")]
+    [InlineData("%%13210@100(4)/200(2)", DrawingStandards.Eu, false, "%%c10-100(4-leg)/200(2-leg) c/c")]
+    [InlineData("%%13212/14@200", DrawingStandards.Us, true, "%%c12/14-200 O.C.")]
+    [InlineData("%%13212/14@200", DrawingStandards.Eu, false, "%%c12/14-200 c/c")]
+    [InlineData("%%1306.5@200", DrawingStandards.Eu, false, "%%c6.5-200 c/c")]
+    [InlineData("4%%13222", DrawingStandards.Us, true, "4-%%c22")]
+    [InlineData("2%%13225+2%%13222", DrawingStandards.Eu, false, "2-%%c25+2-%%c22")]
+    [InlineData("2%%13222+(2%%13212)", DrawingStandards.Us, true, "2-%%c22+(2-%%c12)")]
+    [InlineData("G4%%13212", DrawingStandards.Us, true, "4-%%c12 (SIDE)")]
+    [InlineData("G4%%13212", DrawingStandards.Eu, false, "4-%%c12 (Side)")]
+    [InlineData("N6%%13214", DrawingStandards.Us, true, "6-%%c14 (TORSION)")]
+    [InlineData("N6%%13214", DrawingStandards.Eu, false, "6-%%c14 (Torsion)")]
+    [InlineData("%%13214", DrawingStandards.Eu, false, "%%c14")]
+    [InlineData("C12@200", DrawingStandards.Us, true, "%%c12-200 O.C.")]
+    [InlineData("C12@200", DrawingStandards.Eu, false, "%%c12-200 c/c")]
+    [InlineData("A8@100/200(2)", DrawingStandards.Us, true, "%%c8-100/200 O.C. (2-LEG)")]
+    [InlineData("A8@100/200(2)", DrawingStandards.Eu, false, "%%c8-100/200 c/c (2-leg)")]
+    [InlineData("C12/14@150", DrawingStandards.Eu, false, "%%c12/14-150 c/c")]
+    [InlineData("4C22", DrawingStandards.Eu, false, "4-%%c22")]
+    [InlineData("2C25+2C22", DrawingStandards.Us, true, "2-%%c25+2-%%c22")]
+    [InlineData("G4C12", DrawingStandards.Us, true, "4-%%c12 (SIDE)")]
+    [InlineData("Φ10@150", DrawingStandards.Us, true, "%%c10-150 O.C.")]
+    [InlineData("%%c12@200", DrawingStandards.Eu, false, "%%c12-200 c/c")]
+    [InlineData("B:X%%13210@150;Y%%13210@150", DrawingStandards.Eu, false, "B:X%%c10-150 c/c;Y%%c10-150 c/c")]
+    public void RebarNotationConverter_ConvertsChineseRebarByDrawingStandard_WithoutAtSign(
+        string input,
+        string standard,
+        bool usUpper,
+        string expected)
+    {
+        var actual = RebarNotationConverter.Convert(input, "zh", "en", standard, usUpper, isMText: false, out var converted);
+        Assert.True(converted);
+        Assert.Equal(expected, actual);
+        Assert.DoesNotContain("@", actual, StringComparison.Ordinal);
+        Assert.DoesNotContain("%%13", actual, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("%%13212@200", "%%c12 ш.200")]
+    [InlineData("%%1308@100/200(2)", "%%c8 ш.100/200 (2-ветв.)")]
+    [InlineData("4%%13222", "4-%%c22")]
+    public void RebarNotationConverter_ConvertsChineseRebarToRussianGost(string input, string expected)
+    {
+        var actual = RebarNotationConverter.Convert(input, "zh", "ru", DrawingStandards.Gb, false, isMText: false, out var converted);
+        Assert.True(converted);
+        Assert.Equal(expected, actual);
+    }
+
+    [Theory]
+    [InlineData("Ø12-200 c/c", "%%c12@200")]
+    [InlineData("%%c12-200 O.C.", "%%c12@200")]
+    [InlineData("Ø12 @ 200 O.C.", "%%c12@200")]
+    [InlineData("Ø8-100/200 c/c (2-leg)", "%%c8@100/200(2)")]
+    [InlineData("%%c8-100/200 O.C. (2-LEG)", "%%c8@100/200(2)")]
+    [InlineData("%%c10-100(4-LEG)/200(2-LEG) O.C.", "%%c10@100(4)/200(2)")]
+    [InlineData("H12-200 c/c", "%%c12@200")]
+    [InlineData("R8-100/200 c/c (2-leg)", "%%c8@100/200(2)")]
+    [InlineData("4-Ø22", "4%%c22")]
+    [InlineData("2-Ø25+2-Ø22", "2%%c25+2%%c22")]
+    [InlineData("4H22", "4%%c22")]
+    [InlineData("#4 @ 8\" O.C.", "#4@8\"")]
+    [InlineData("#5-12\" O.C.", "#5@12\"")]
+    [InlineData("4-%%c12 (SIDE)", "G4%%c12")]
+    [InlineData("4-Ø14 (TORSION)", "N4%%c14")]
+    public void RebarNotationConverter_ConvertsForeignRebarToChineseStandard(string input, string expected)
+    {
+        var actual = RebarNotationConverter.Convert(input, "en", "zh", DrawingStandards.Gb, false, isMText: false, out var converted);
+        Assert.True(converted);
+        Assert.Equal(expected, actual);
+    }
+
+    [Theory]
+    [InlineData("C30")]
+    [InlineData("C30/37")]
+    [InlineData("C25")]
+    [InlineData("HRB400")]
+    [InlineData("B500B")]
+    [InlineData("KL1(2)")]
+    [InlineData("DN150")]
+    [InlineData("%%c100")]
+    [InlineData("A1")]
+    [InlineData("B2")]
+    [InlineData("user12@163.com")]
+    [InlineData("±0.000")]
+    public void RebarNotationConverter_DoesNotCorruptConcreteGradesAxesOrPipes(string input)
+    {
+        var zhToEn = RebarNotationConverter.Convert(input, "zh", "en", DrawingStandards.Us, true, isMText: false, out var conv1);
+        Assert.False(conv1);
+        Assert.Equal(input, zhToEn);
+
+        var enToZh = RebarNotationConverter.Convert(input, "en", "zh", DrawingStandards.Gb, false, isMText: false, out var conv2);
+        Assert.False(conv2);
+        Assert.Equal(input, enToZh);
+    }
+
+    [Fact]
+    public void RebarNotationConverter_PreservesMTextControls_AndIntegratesWithFilterAndQa()
+    {
+        // 1. MText 控制码无损保留
+        const string mtext = @"{\fSimSun|b0|i0;%%13212@200\P双层双向}";
+        var convertedMText = RebarNotationConverter.Convert(mtext, "zh", "en", DrawingStandards.Us, true, isMText: true, out var changed);
+        Assert.True(changed);
+        Assert.Equal(@"{\fSimSun|b0|i0;%%c12-200 O.C.\P双层双向}", convertedMText);
+
+        // 2. CadTextFilter 放行纯配筋标注（TSSD / PKPM / 外文配筋），同时仍拦截混凝土等级 C30/37
+        Assert.True(CadTextFilter.NeedsTranslation("%%13212@200", isMText: false, "zh", skipCodes: true));
+        Assert.True(CadTextFilter.NeedsTranslation("C12@200", isMText: false, "zh", skipCodes: true));
+        Assert.True(CadTextFilter.NeedsTranslation("4%%13222", isMText: false, "zh", skipCodes: true));
+        Assert.True(CadTextFilter.NeedsTranslation("4-Ø22", isMText: false, "en", skipCodes: true));
+        Assert.False(CadTextFilter.NeedsTranslation("C30/37", isMText: false, "zh", skipCodes: true));
+        Assert.False(CadTextFilter.NeedsTranslation("KL1(2)", isMText: false, "zh", skipCodes: true));
+
+        // 3. 纯配筋 0ms 直译快路径（纯配筋直接完成；混合文字返回 false 交由主翻译流程继续译中文）
+        Assert.True(RebarNotationConverter.TryTranslatePureRebarFastPath("%%1308@100/200(2)", false, "zh", "en", DrawingStandards.Eu, false, out var pureEu));
+        Assert.Equal("%%c8-100/200 c/c (2-leg)", pureEu);
+        Assert.False(RebarNotationConverter.TryTranslatePureRebarFastPath("板底筋 %%13210@150 双层双向", false, "zh", "en", DrawingStandards.Us, true, out _));
+
+        // 4. 出图质检雷达：残留未转换的 TSSD %%13212@200 判为漏译；已转为 %%c12-200 O.C. 判为通过
+        Assert.True(DrawingQaAnalyzer.HasResidualSourceLanguage("%%13212@200", false, "zh", "en", TranslationOutputModes.Replace));
+        Assert.False(DrawingQaAnalyzer.HasResidualSourceLanguage("%%c12-200 O.C.", false, "zh", "en", TranslationOutputModes.Replace));
+    }
+
+    [Fact]
+    public async Task LocalOfflineProvider_TranslatesPureAndMixedRebar_ByDrawingStandard()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "CadTranslate_RebarNonAi_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var tempTm = Path.Combine(tempDir, "tm.json");
+        var tempGlossary = Path.Combine(tempDir, "glossary.json");
+        try
+        {
+            var provider = new LocalOfflineTranslationProvider(new GlossaryService(), new TranslationMemoryService(tempTm));
+
+            // 1. 美标 zh -> en
+            var usSettings = new AppSettings
+            {
+                Provider = new ProviderSettings { Type = ProviderTypes.LocalOffline, SourceLanguage = "zh", TargetLanguage = "en" },
+                Translation = new TranslationSettings { DrawingStandard = DrawingStandards.Us, UsUppercaseStyle = true },
+                GlossaryPath = tempGlossary
+            };
+            var usResp = await provider.TranslateAsync(
+                new[]
+                {
+                    new TranslationRequestItem("R1", "%%1308@100/200(2)"),
+                    new TranslationRequestItem("R2", "板底筋 %%13210@150 双层双向")
+                },
+                usSettings,
+                CancellationToken.None);
+
+            Assert.True(usResp[0].Success);
+            Assert.Equal("%%c8-100/200 O.C. (2-LEG)", usResp[0].TranslatedText);
+            Assert.True(usResp[1].Success);
+            Assert.Equal("SLAB BOT. BARS %%c10-150 O.C. T&B E.W.", usResp[1].TranslatedText);
+
+            // 2. 欧标 zh -> en
+            var euSettings = new AppSettings
+            {
+                Provider = new ProviderSettings { Type = ProviderTypes.LocalOffline, SourceLanguage = "zh", TargetLanguage = "en" },
+                Translation = new TranslationSettings { DrawingStandard = DrawingStandards.Eu, UsUppercaseStyle = false },
+                GlossaryPath = tempGlossary
+            };
+            var euResp = await provider.TranslateAsync(
+                new[]
+                {
+                    new TranslationRequestItem("R3", "C12@200"),
+                    new TranslationRequestItem("R4", "板底筋 %%13210@150 双层双向")
+                },
+                euSettings,
+                CancellationToken.None);
+
+            Assert.True(euResp[0].Success);
+            Assert.Equal("%%c12-200 c/c", euResp[0].TranslatedText);
+            Assert.True(euResp[1].Success);
+            Assert.Equal("Slab Bottom Bars %%c10-150 c/c T&B B/W", euResp[1].TranslatedText);
+
+            // 3. 外图汉化 en -> zh（欧标与美标分别按所选标准准确汉化）
+            var euToZhSettings = new AppSettings
+            {
+                Provider = new ProviderSettings { Type = ProviderTypes.LocalOffline, SourceLanguage = "en", TargetLanguage = "zh" },
+                Translation = new TranslationSettings { DrawingStandard = DrawingStandards.Eu },
+                GlossaryPath = tempGlossary
+            };
+            var euToZhResp = await provider.TranslateAsync(
+                new[]
+                {
+                    new TranslationRequestItem("R5", "Ø12-200 c/c"),
+                    new TranslationRequestItem("R6", "Ø10-150 c/c T&B B/W")
+                },
+                euToZhSettings,
+                CancellationToken.None);
+
+            Assert.True(euToZhResp[0].Success);
+            Assert.Equal("%%c12@200", euToZhResp[0].TranslatedText);
+            Assert.True(euToZhResp[1].Success);
+            Assert.Contains("%%c10@150", euToZhResp[1].TranslatedText!, StringComparison.Ordinal);
+            Assert.Contains("双层双向", euToZhResp[1].TranslatedText!, StringComparison.Ordinal);
+
+            var usToZhSettings = new AppSettings
+            {
+                Provider = new ProviderSettings { Type = ProviderTypes.LocalOffline, SourceLanguage = "en", TargetLanguage = "zh" },
+                Translation = new TranslationSettings { DrawingStandard = DrawingStandards.Us },
+                GlossaryPath = tempGlossary
+            };
+            var usToZhResp = await provider.TranslateAsync(
+                new[] { new TranslationRequestItem("R7", "Ø10-150 O.C. T&B E.W.") },
+                usToZhSettings,
+                CancellationToken.None);
+
+            Assert.True(usToZhResp[0].Success);
+            Assert.Contains("%%c10@150", usToZhResp[0].TranslatedText!, StringComparison.Ordinal);
+            Assert.Contains("双层双向", usToZhResp[0].TranslatedText!, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+            GlossaryService.InvalidateCache();
+        }
+    }
+
+    [Fact]
+    public void LocateViewportFraming_PreservesAspectRatioAndHandlesDegenerateExtents()
+    {
+        // 1. 常规单行工程文字（宽 1200, 高 300）在 16:9 视口下居中留白并保持视口纵横比
+        var (w1, h1) = TextStyleAdjustCalculator.ComputeLocateFramedViewSize(1200, 300, 16000, 9000);
+        Assert.True(w1 >= 1200 * 3.0);
+        Assert.True(h1 >= 300 * 5.5);
+        Assert.InRange(w1 / h1, 16.0 / 9.0 - 0.05, 16.0 / 9.0 + 0.05);
+
+        // 2. 退化/零宽高或 NaN 输入不崩溃、返回有效正视口尺寸
+        var (w2, h2) = TextStyleAdjustCalculator.ComputeLocateFramedViewSize(0, double.NaN, 0, 0);
+        Assert.True(w2 >= 1.0 && !double.IsNaN(w2) && !double.IsInfinity(w2));
+        Assert.True(h2 >= 1.0 && !double.IsNaN(h2) && !double.IsInfinity(h2));
+    }
+}
+
+public sealed class V110FirstPrinciplesAuditRegressionTests
+{
+    [Fact]
+    public void TextTranslationPipeline_ResolvesFastPathBeforePlaceholderLock_AndRestoresAllTokens()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "CadTranslate_Pipeline_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var tmPath = Path.Combine(tempDir, "tm.json");
+        var glossaryPath = Path.Combine(tempDir, "glossary.json");
+        try
+        {
+            var tm = new TranslationMemoryService(tmPath);
+            tm.RecordBatch(new[] { ("消防水池", "Verified Fire Cistern") }, "zh", "en", DrawingStandards.Us, isVerified: true);
+
+            var glossarySvc = new GlossaryService();
+            var matcher = glossarySvc.LoadMatcherCached(glossaryPath, "zh", "en", true, EngineeringDisciplines.General, DrawingStandards.Us);
+
+            var settings = new AppSettings
+            {
+                Provider = new ProviderSettings { Type = ProviderTypes.OpenAiCompatible, SourceLanguage = "zh", TargetLanguage = "en" },
+                Translation = new TranslationSettings
+                {
+                    DrawingStandard = DrawingStandards.Us,
+                    UsUppercaseStyle = true,
+                    GlossaryMode = GlossaryConstraintModes.PlaceholderLock,
+                    UseTranslationMemory = true,
+                    UseExactGlossaryFastPath = true
+                },
+                GlossaryPath = glossaryPath
+            };
+
+            var ctx = TextPipelineContext.Create(settings, matcher, tm);
+
+            // 1. 纯配筋 0ms 直译（按美标 US，不被默认 GB 覆盖）
+            var rebarPrepared = TextTranslationPipeline.Prepare("%%1308@100/200(2)", isMText: false, isDimension: false, ctx);
+            Assert.True(TextTranslationPipeline.TryResolveLocalFastPath(rebarPrepared, ctx, out var rebarOut, out var rebarSrc));
+            Assert.Equal("rebar", rebarSrc);
+            Assert.Equal("%%c8-100/200 O.C. (2-LEG)", rebarOut);
+
+            // 2. 即使开启 PlaceholderLock，人工审定 TM 仍必须在占位符替换前 0ms 命中
+            var tmPrepared = TextTranslationPipeline.Prepare("消防水池", isMText: false, isDimension: false, ctx);
+            Assert.True(TextTranslationPipeline.TryResolveLocalFastPath(tmPrepared, ctx, out var tmOut, out var tmSrc));
+            Assert.Equal("tm-verified", tmSrc);
+            Assert.Equal("Verified Fire Cistern", tmOut);
+
+            // 3. 混合文本严格校验并还原 TermTokens + FormatTokens，绝不泄漏 [[T0]] 或 [[CAD_FMT_0000]]
+            var mixedPrepared = TextTranslationPipeline.Prepare(@"{\fSimSun;混凝土强度等级 C30}", isMText: true, isDimension: false, ctx);
+            Assert.NotEqual(mixedPrepared.CacheKey, TextTranslationPipeline.Prepare(@"{\fArial;混凝土强度等级 C30}", isMText: true, isDimension: false, ctx).CacheKey);
+
+            var simulatedModelOutput = mixedPrepared.FinalProtectedText.Replace("等级", "Grade");
+            Assert.True(TextTranslationPipeline.TryRestoreAllTokens(
+                simulatedModelOutput,
+                mixedPrepared.FormatTokens,
+                mixedPrepared.TermTokens,
+                glossarySvc,
+                out var restored,
+                out _));
+            Assert.DoesNotContain("[[T", restored, StringComparison.Ordinal);
+            Assert.DoesNotContain("[[CAD_FMT_", restored, StringComparison.Ordinal);
+            Assert.StartsWith(@"{\fSimSun;", restored, StringComparison.Ordinal);
+
+            // 4. 缺失或残缺占位符必须被拒绝
+            Assert.False(TextTranslationPipeline.TryRestoreAllTokens(
+                "Corrupted output without tokens",
+                mixedPrepared.FormatTokens,
+                mixedPrepared.TermTokens,
+                glossarySvc,
+                out _,
+                out _));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+            GlossaryService.InvalidateCache();
+        }
+    }
+
+    [Fact]
+    public void CadTextFilter_LinearTokenizer_CompletesPathologicalInputsInMilliseconds()
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var pathologicalMeasurement = string.Join(" ", Enumerable.Range(1, 35).Select(i => i.ToString("D2"))) + " TOTAL";
+        var pathologicalMember = "A1" + string.Concat(Enumerable.Repeat("-1", 35)) + " NOTE";
+
+        Assert.True(CadTextFilter.NeedsTranslation(pathologicalMeasurement, isMText: false, "en", skipCodes: true));
+        Assert.True(CadTextFilter.NeedsTranslation(pathologicalMember, isMText: false, "en", skipCodes: true));
+        Assert.False(CadTextFilter.NeedsTranslation("2.0 kN/m²", isMText: false, "en", skipCodes: true));
+        Assert.False(CadTextFilter.NeedsTranslation("150 kg/m³", isMText: false, "en", skipCodes: true));
+        sw.Stop();
+
+        Assert.True(sw.ElapsedMilliseconds < 200, $"Expected linear-time filter (<200ms), took {sw.ElapsedMilliseconds}ms");
+    }
+
+    [Theory]
+    [InlineData("1C16", EngineeringDisciplines.General)]
+    [InlineData("2C20", EngineeringDisciplines.General)]
+    [InlineData("3C32", EngineeringDisciplines.General)]
+    [InlineData("2C20", EngineeringDisciplines.Electrical)]
+    [InlineData("4C22", EngineeringDisciplines.Electrical)]
+    [InlineData("2-T8", EngineeringDisciplines.General)]
+    [InlineData("4-T12", EngineeringDisciplines.Electrical)]
+    [InlineData("1-R20", EngineeringDisciplines.Architecture)]
+    public void RebarNotationConverter_ProtectsElectricalBreakersLampsAndRValues(string input, string discipline)
+    {
+        var zhOut = RebarNotationConverter.Convert(input, "zh", "en", DrawingStandards.Us, true, isMText: false, out var zhConv, discipline);
+        Assert.False(zhConv);
+        Assert.Equal(input, zhOut);
+
+        var enOut = RebarNotationConverter.Convert(input, "en", "zh", DrawingStandards.Gb, false, isMText: false, out var enConv, discipline);
+        Assert.False(enConv);
+        Assert.Equal(input, enOut);
+    }
+
+    [Fact]
+    public void RebarNotationConverter_ExplicitStructuralDiscipline_AllowsBareLetterRebar()
+    {
+        var converted = RebarNotationConverter.Convert("2C20", "zh", "en", DrawingStandards.Eu, false, isMText: false, out var ok, EngineeringDisciplines.Structure);
+        Assert.True(ok);
+        Assert.Equal("2-%%c20", converted);
+    }
+
+    [Fact]
+    public void EngineeringPatternTranslator_FixesDoubleFloorAndUnitlessHeights()
+    {
+        static string? NoSub(string _) => null;
+        Assert.True(EngineeringPatternTranslator.TryTranslate("3层平面图", "zh", "en", DrawingStandards.Gb, NoSub, out var floorPlan));
+        Assert.Equal("3rd Floor Plan", floorPlan);
+        Assert.DoesNotContain("Floor Floor", floorPlan, StringComparison.OrdinalIgnoreCase);
+
+        // 无单位安装高度不再凭空捏造 "mm"
+        Assert.True(EngineeringPatternTranslator.TryTranslate("距地1.4", "zh", "en", DrawingStandards.Us, NoSub, out var hNoUnit));
+        Assert.DoesNotContain("mm", hNoUnit, StringComparison.OrdinalIgnoreCase);
+
+        // 带显式单位保留原单位
+        Assert.True(EngineeringPatternTranslator.TryTranslate("底距地1400mm", "zh", "en", DrawingStandards.Gb, NoSub, out var hWithUnit));
+        Assert.Contains("1400mm", hWithUnit, StringComparison.Ordinal);
+
+        // 区分底标高/顶标高语义
+        Assert.True(EngineeringPatternTranslator.TryTranslate("底标高-1.500", "zh", "en", DrawingStandards.Gb, NoSub, out var botElev));
+        Assert.Contains("Bot.", botElev, StringComparison.OrdinalIgnoreCase);
+        Assert.True(EngineeringPatternTranslator.TryTranslate("顶标高+3.600", "zh", "en", DrawingStandards.Gb, NoSub, out var topElev));
+        Assert.Contains("Top", topElev, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void DrawingStandardFormatter_PreservesMTextControlsAndStartOfStringUnits()
+    {
+        // \O \o \k \h0.8x; 在 MText 全大写模式下必须完整保留原大小写
+        var mtext = @"{\Oconcrete\o \h0.8x;slab \knote\k} 200mm";
+        var formatted = DrawingStandardFormatter.Format(mtext, "en", DrawingStandards.Us, usUppercaseStyle: true, isMText: true);
+        Assert.Contains(@"\O", formatted, StringComparison.Ordinal);
+        Assert.Contains(@"\o", formatted, StringComparison.Ordinal);
+        Assert.Contains(@"\h0.8x;", formatted, StringComparison.Ordinal);
+        Assert.Contains(@"\k", formatted, StringComparison.Ordinal);
+        Assert.Contains("200mm", formatted, StringComparison.Ordinal);
+        Assert.Contains("SLAB", formatted, StringComparison.Ordinal);
+
+        // 冒号后及句首的无歧义 SI 单位保持法定大小写，普通英文词转为全大写
+        var unitText = DrawingStandardFormatter.Format("unit:kPa / MPa", "en", DrawingStandards.Us, usUppercaseStyle: true, isMText: false);
+        Assert.Equal("UNIT:kPa / MPa", unitText);
+    }
+
+    [Fact]
+    public void MTextFormatProtector_HandlesBackslashPathsStandaloneSymbolsAndRejectsHallucinatedTokens()
+    {
+        // 单遍扫描不误拆双反斜杠路径
+        var strippedPath = MTextFormatProtector.StripForAnalysis(@"C:\\Projects\\Name", isMText: true);
+        Assert.Contains(@"C:\Projects\Name", strippedPath, StringComparison.Ordinal);
+
+        // 独立 %%p 与 %%c 控制码在保护阶段被隔离
+        var (prot, tokens) = MTextFormatProtector.Protect("%%p0.000 标高", isMText: false);
+        Assert.NotEmpty(tokens);
+        Assert.True(MTextFormatProtector.TryRestore(prot.Replace("标高", "ELEV."), tokens, out var okRestored, out _));
+        Assert.Equal("%%p0.000 ELEV.", okRestored);
+
+        // 模型幻觉编造的未注册占位符必须被拒绝
+        Assert.False(MTextFormatProtector.TryRestore("[[CAD_FMT_9999]] ELEV.", tokens, out _, out _));
+
+        // 复制包含花括号的控制符占位符导致括号不平衡必须被拒绝
+        var (braceProt, braceTokens) = MTextFormatProtector.Protect(@"{\fSimSun;混凝土}", isMText: true);
+        var dupBraceOutput = braceProt + " " + braceTokens.Keys.First();
+        Assert.False(MTextFormatProtector.TryRestore(dupBraceOutput, braceTokens, out _, out _));
+    }
+
+    [Fact]
+    public void ParagraphTaskBuilder_HandlesGeodeticCoordinatesMeterUnitsAndDepthZeroParagraphSplit()
+    {
+        // 1. 测绘级大坐标 (500000, 3500000) 旋转 37° 且两行略有角度差 0.004 rad 时仍能正确聚簇（不因绕原点旋转产生上千米漂移）
+        var rot1 = 37.0 * Math.PI / 180.0;
+        var rot2 = rot1 + 0.004;
+        var h = 0.25; // 米制图纸（h=0.25m，小于 1.0）
+        var dx = Math.Sin(rot1) * (h * 1.6);
+        var dy = -Math.Cos(rot1) * (h * 1.6);
+
+        var line1 = new TextSpatialInfo("H1", "DBText", "第一行设计说明内容", "第一行设计说明内容", "NOTE", "Standard", false, 500000.0, 3500000.0, h, rot1, 0, 1.0, 4.0, h);
+        var line2 = new TextSpatialInfo("H2", "DBText", "第二行设计说明内容", "第二行设计说明内容", "NOTE", "Standard", false, 500000.0 + dx, 3500000.0 + dy, h, rot2, 0, 1.0, 4.0, h);
+
+        var builder = new ParagraphTaskBuilder();
+        var clusters = builder.BuildClusters(new[] { line1, line2 }, x => x, TranslationMode.DesignNote);
+        Assert.Single(clusters);
+        Assert.Equal(2, clusters[0].Items.Count);
+
+        // 2. 花括号深度 0 处的 \P 拆分，不破坏 {\fArial;Line1\PLine2} 内部括号结构
+        var parts = ParagraphMerger.SplitTopLevelParagraphBreaks(@"{\fArial;第一行\P第二行}\P第三行");
+        Assert.Equal(2, parts.Count);
+        Assert.Equal(@"{\fArial;第一行\P第二行}", parts[0]);
+        Assert.Equal("第三行", parts[1]);
+    }
+
+    [Fact]
+    public void ExcelXlsxReader_SkipsChinesePhoneticRuns_IgnoresFormulaErrors_AndBoundsColumnIndex()
+    {
+        var tempXlsx = Path.Combine(Path.GetTempPath(), $"CadTranslate_RPh_{Guid.NewGuid():N}.xlsx");
+        try
+        {
+            using (var fs = new FileStream(tempXlsx, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var zip = new System.IO.Compression.ZipArchive(fs, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                void WriteXml(string path, string xml)
+                {
+                    var e = zip.CreateEntry(path);
+                    using var sw = new StreamWriter(e.Open(), new System.Text.UTF8Encoding(false));
+                    sw.Write(xml);
+                }
+
+                WriteXml("xl/workbook.xml",
+                    "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>");
+                WriteXml("xl/_rels/workbook.xml.rels",
+                    "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>");
+                WriteXml("xl/sharedStrings.xml",
+                    "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">" +
+                    "<si><t>原文</t></si>" +
+                    "<si><t>译文</t></si>" +
+                    "<si><t>配电室</t><rPh sb=\"0\" eb=\"3\"><t>PEI DIAN SHI</t></rPh><phoneticPr fontId=\"1\"/></si>" +
+                    "</sst>");
+                WriteXml("xl/worksheets/sheet1.xml",
+                    "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>" +
+                    "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row>" +
+                    "<row r=\"2\"><c r=\"A2\" t=\"s\"><v>2</v></c><c r=\"B2\" t=\"e\"><v>#N/A</v></c></row>" +
+                    "</sheetData></worksheet>");
+            }
+
+            var sheet = ExcelXlsxReader.ReadFirstSheet(tempXlsx);
+            Assert.Single(sheet.Rows);
+            Assert.Equal("配电室", sheet.Rows[0][0]); // 绝不混入 "PEI DIAN SHI"
+            Assert.Equal(string.Empty, sheet.Rows[0][1]); // 公式错误 #N/A 过滤为空
+
+            Assert.True(ExcelXlsxReader.TryParseColumnIndex("XFD1", out var maxCol) && maxCol == 16383);
+            Assert.False(ExcelXlsxReader.TryParseColumnIndex("ZZZZ1", out _));
+        }
+        finally
+        {
+            try { if (File.Exists(tempXlsx)) File.Delete(tempXlsx); } catch { }
+        }
+    }
+
+    [Fact]
+    public void TranslationMemoryAndGlossary_PreserveVerifiedEntries_AndMatchCjkAdjacentAscii()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "CadTranslate_TmGloss_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        var tmPath = Path.Combine(tempDir, "tm.json");
+        var glossaryPath = Path.Combine(tempDir, "glossary.json");
+        try
+        {
+            // 1. 人工审定 TM 条目不会被后写入的普通自动缓存覆盖（即便落盘重载）
+            var tm = new TranslationMemoryService(tmPath);
+            tm.RecordBatch(new[] { ("剪力墙", "Verified Shear Wall") }, "zh", "en", DrawingStandards.Gb, isVerified: true);
+            tm.RecordBatch(new[] { ("剪力墙", "Auto Shear Wall") }, "zh", "en", DrawingStandards.Gb, isVerified: false);
+
+            var tmReloaded = new TranslationMemoryService(tmPath);
+            Assert.True(tmReloaded.TryLookup("剪力墙", "zh", "en", DrawingStandards.Gb, out var hit, out var isVerified));
+            Assert.True(isVerified);
+            Assert.Equal("Verified Shear Wall", hit);
+
+            // 2. 词库支持紧邻中文字符的 ASCII 术语匹配（如 "采用C30混凝土" / "安装PVC管"）
+            var doc = new GlossaryDocument
+            {
+                SchemaVersion = 1,
+                BuiltinVersion = "999.0",
+                Categories = new List<GlossaryCategory> { new() { Id = "test", Name = "测试" } },
+                Terms = new List<GlossaryEntry>
+                {
+                    new() { Id = "1", CategoryId = "test", Zh = "PVC", En = "PVC Conduit" }
+                }
+            };
+            var svc = new GlossaryService();
+            svc.SaveDocument(glossaryPath, doc);
+            var matcher = svc.LoadMatcherCached(glossaryPath, "zh", "en", true);
+            var (prot, tokens) = matcher.ProtectTerms("安装PVC管");
+            Assert.Contains("PVC Conduit", tokens.Values);
+            Assert.Contains("[[T", prot, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+            GlossaryService.InvalidateCache();
+        }
+    }
+
+    [Fact]
+    public void DrawingQaAnalyzer_FixesBilingualUnitFalseNegative_AndDetectsVisualTextOverlaps()
+    {
+        // 1. 双语模式下仅有工程单位 mm / C30 不应掩盖未翻译的中文
+        Assert.True(DrawingQaAnalyzer.HasResidualSourceLanguage(
+            "混凝土强度等级 C30 / 200mm",
+            isMText: false,
+            sourceLanguage: "zh",
+            targetLanguage: "en",
+            outputMode: TranslationOutputModes.BilingualInline));
+
+        // 真正包含英文译文单词时判定为已译
+        Assert.False(DrawingQaAnalyzer.HasResidualSourceLanguage(
+            "混凝土强度等级 C30 / Concrete Grade C30",
+            isMText: false,
+            sourceLanguage: "zh",
+            targetLanguage: "en",
+            outputMode: TranslationOutputModes.BilingualInline));
+
+        // 2. 文字压盖碰撞检测：检出真实重叠对，跳过无重叠与跨空间文字
+        var boxes = new List<QaTextBox2D>
+        {
+            new("A1", "MODEL", "模型空间", "Model", "TEXT", "DBText", "MECHANICAL ROOM EQUIPMENT", 0, 0, 120, 10, 10, false, 1.0),
+            new("A2", "MODEL", "模型空间", "Model", "TEXT", "DBText", "ELECTRICAL SHAFT", 60, 2, 160, 12, 10, false, 1.0),
+            new("A3", "MODEL", "模型空间", "Model", "TEXT", "DBText", "FAR AWAY LABEL", 500, 500, 620, 510, 10, false, 1.0),
+            new("B1", "LAYOUT1", "布局:A1", "A1", "TEXT", "DBText", "SAME COORDS OTHER SPACE", 0, 0, 120, 10, 10, false, 1.0)
+        };
+
+        var overlaps = DrawingQaAnalyzer.DetectTextOverlaps(boxes);
+        Assert.Single(overlaps);
+        Assert.Equal("A1", overlaps[0].PrimaryHandle);
+        Assert.Equal("A2", overlaps[0].CollidingHandle);
+        Assert.True(overlaps[0].OverlapRatio >= 0.35);
+        Assert.Equal("严重压盖", overlaps[0].Severity);
+    }
+
+    [Fact]
+    public void AtomicFileStore_AndHistoryUnsavedMigration_WorkReliably()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "CadTranslate_AtomicHist_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var probeFile = Path.Combine(tempDir, "atomic.json");
+            AtomicFileStore.WriteAllTextAtomic(probeFile, "{\"ok\":1}");
+            AtomicFileStore.WriteAllTextAtomic(probeFile, "{\"ok\":2}");
+            Assert.Equal("{\"ok\":2}", AtomicFileStore.ReadAllTextWithRetry(probeFile));
+
+            // 模拟未保存图纸先产生历史，再 SAVEAS 为正式路径后自动按 FingerprintGuid 迁移继承
+            var svc = new TranslationHistoryService(tempDir);
+            var guid = "12345678-90AB-CDEF-1234-567890ABCDEF";
+            var unsavedId = TranslationHistoryService.ResolveDrawingIdentity(string.Empty, guid, "Drawing1.dwg");
+            svc.AppendEntries(unsavedId, new[]
+            {
+                new TranslationHistoryEntry
+                {
+                    TargetHandle = "1A2B",
+                    SourceContent = "一层平面图",
+                    InitialTranslatedContent = "1st Floor Plan",
+                    CurrentTranslatedContent = "1st Floor Plan"
+                }
+            });
+
+            var savedId = TranslationHistoryService.ResolveDrawingIdentity(@"C:\Projects\BuildingA.dwg", guid, "BuildingA.dwg");
+            var loaded = svc.Load(savedId);
+            Assert.Single(loaded.Entries);
+            Assert.Equal("1A2B", loaded.Entries[0].TargetHandle);
+            Assert.Equal(savedId.DrawingKey, loaded.DrawingKey);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
         }
     }
 }

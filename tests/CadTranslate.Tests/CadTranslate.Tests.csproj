@@ -21,11 +21,14 @@
     <Compile Include="..\..\src\Configuration.cs" Link="src\Configuration.cs" />
     <Compile Include="..\..\src\ApiKeyStore.cs" Link="src\ApiKeyStore.cs" />
     <Compile Include="..\..\src\AuditLogger.cs" Link="src\AuditLogger.cs" />
+    <Compile Include="..\..\src\AtomicFileStore.cs" Link="src\AtomicFileStore.cs" />
     <Compile Include="..\..\src\RuntimeCompatibility.cs" Link="src\RuntimeCompatibility.cs" />
     <Compile Include="..\..\src\MTextFormatProtector.cs" Link="src\MTextFormatProtector.cs" />
     <Compile Include="..\..\src\CadTextFilter.cs" Link="src\CadTextFilter.cs" />
     <Compile Include="..\..\src\DrawingStandardProfiles.cs" Link="src\DrawingStandardProfiles.cs" />
     <Compile Include="..\..\src\DrawingStandardFormatter.cs" Link="src\DrawingStandardFormatter.cs" />
+    <Compile Include="..\..\src\RebarNotationConverter.cs" Link="src\RebarNotationConverter.cs" />
+    <Compile Include="..\..\src\TextTranslationPipeline.cs" Link="src\TextTranslationPipeline.cs" />
     <Compile Include="..\..\src\GlossaryService.cs" Link="src\GlossaryService.cs" />
     <Compile Include="..\..\src\ParagraphTaskBuilder.cs" Link="src\ParagraphTaskBuilder.cs" />
     <Compile Include="..\..\src\ParagraphMerger.cs" Link="src\ParagraphMerger.cs" />
@@ -39,6 +42,9 @@
     <Compile Include="..\..\src\PseudoTableCellDetector.cs" Link="src\PseudoTableCellDetector.cs" />
     <Compile Include="..\..\src\BilingualLayerNaming.cs" Link="src\BilingualLayerNaming.cs" />
     <Compile Include="..\..\src\DrawingQaAnalyzer.cs" Link="src\DrawingQaAnalyzer.cs" />
+    <Compile Include="..\..\src\NonAiEnglishDictionary.cs" Link="src\NonAiEnglishDictionary.cs" />
+    <Compile Include="..\..\src\EngineeringPatternTranslator.cs" Link="src\EngineeringPatternTranslator.cs" />
+    <Compile Include="..\..\src\LocalOfflineTranslationProvider.cs" Link="src\LocalOfflineTranslationProvider.cs" />
     <Compile Include="..\..\src\TextStyleAdjustCalculator.cs" Link="src\TextStyleAdjustCalculator.cs" />
     <Compile Include="..\..\Installer\EnvironmentChecker.cs" Link="Installer\EnvironmentChecker.cs" />
     <Compile Include="*.cs" />
@@ -46,6 +52,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="..\..\Resources\glossary.default.json" LogicalName="CadTranslate.glossary.default.json" />
+    <EmbeddedResource Include="..\..\Resources\nonai.english.tsv.gz" LogicalName="CadTranslate.nonai.english.tsv.gz" />
     <None Include="..\..\Resources\glossary.default.json" Link="glossary.default.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

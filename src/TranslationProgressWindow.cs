@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -7,9 +8,14 @@ namespace CadTranslate;
 /// <summary>
 /// 非模态翻译进度浮窗（HUD）：
 /// 后台翻译期间实时展示进度条、写回/缓存复用/跳过/失败统计及一键中止按钮，不阻塞 CAD 缩放与平移。
+/// 自动按 AutoCAD 所在显示器的 DPI 与工作区尺寸动态贴合右下角，并在文字换行增高时自动防溢出。
 /// </summary>
 public sealed class TranslationProgressWindow : Window
 {
+    private const double RightMargin = 28;
+    private const double BottomMargin = 52; // 避让 Windows 任务栏与 AutoCAD 底部状态栏
+    private const double EdgePadding = 16;
+
     private readonly ProgressBar _progressBar = new();
     private readonly TextBlock _subtitleText = new();
     private readonly TextBlock _percentText = new();
@@ -23,6 +29,7 @@ public sealed class TranslationProgressWindow : Window
     private readonly Action _onCancel;
     private bool _completed;
     private bool _closed;
+    private bool _initialPositioned;
 
     private TranslationProgressWindow(string title, string subtitle, int totalSteps, Action onCancel)
     {
@@ -36,9 +43,10 @@ public sealed class TranslationProgressWindow : Window
         WindowStartupLocation = WindowStartupLocation.Manual;
         UiTheme.ApplyWindow(this);
 
-        var workArea = SystemParameters.WorkArea;
-        Left = Math.Max(16, workArea.Right - Width - 26);
-        Top = Math.Max(16, workArea.Bottom - 270);
+        // 先给一个安全的保守初值（避免窗口首帧闪在屏幕外），Loaded 后按真实渲染高度与 CAD 所在屏精准定位
+        var initialWork = SystemParameters.WorkArea;
+        Left = Math.Max(initialWork.Left + EdgePadding, initialWork.Right - Width - RightMargin);
+        Top = Math.Max(initialWork.Top + EdgePadding, initialWork.Bottom - 400);
 
         _subtitleText.Text = subtitle;
         _subtitleText.FontSize = 12;
@@ -121,8 +129,127 @@ public sealed class TranslationProgressWindow : Window
         content.Children.Add(footer);
 
         Content = new Border { Padding = new Thickness(16), Child = UiTheme.Card(content, new Thickness(16)) };
+        Loaded += (_, _) => PositionWithinHostWorkArea(initialPlacement: true);
+        SizeChanged += (_, _) => PositionWithinHostWorkArea(initialPlacement: !_initialPositioned);
         Closed += (_, _) => _closed = true;
     }
+
+    private void PositionWithinHostWorkArea(bool initialPlacement)
+    {
+        if (_closed) return;
+
+        var workArea = ResolveHostWorkAreaDip();
+        var winWidth = ActualWidth > 1 ? ActualWidth : Width;
+        var winHeight = ActualHeight > 1 ? ActualHeight : 340;
+
+        if (initialPlacement)
+        {
+            var anchor = ResolveOwnerWindowRectDip(workArea);
+            var targetRight = Math.Min(workArea.Right - RightMargin, anchor.Right - RightMargin);
+            var targetBottom = Math.Min(workArea.Bottom - BottomMargin, anchor.Bottom - BottomMargin);
+
+            Left = Clamp(targetRight - winWidth, workArea.Left + EdgePadding, Math.Max(workArea.Left + EdgePadding, workArea.Right - winWidth - EdgePadding));
+            Top = Clamp(targetBottom - winHeight, workArea.Top + EdgePadding, Math.Max(workArea.Top + EdgePadding, workArea.Bottom - winHeight - EdgePadding));
+            _initialPositioned = true;
+            return;
+        }
+
+        // 状态文字换行导致窗口增高时，仅在即将溢出边界时自动向上/向左回调，不干扰用户手动拖动
+        var maxLeft = Math.Max(workArea.Left + EdgePadding, workArea.Right - winWidth - EdgePadding);
+        var maxTop = Math.Max(workArea.Top + EdgePadding, workArea.Bottom - winHeight - EdgePadding);
+        if (Left > maxLeft) Left = maxLeft;
+        if (Left < workArea.Left + EdgePadding) Left = workArea.Left + EdgePadding;
+        if (Top > maxTop) Top = maxTop;
+        if (Top < workArea.Top + EdgePadding) Top = workArea.Top + EdgePadding;
+    }
+
+    private Rect ResolveHostWorkAreaDip()
+    {
+        try
+        {
+            var ownerHwnd = Autodesk.Windows.ComponentManager.ApplicationWindow;
+            if (ownerHwnd != IntPtr.Zero)
+            {
+                var hMonitor = MonitorFromWindow(ownerHwnd, MonitorDefaultToNearest);
+                if (hMonitor != IntPtr.Zero)
+                {
+                    var info = new MonitorInfo { cbSize = Marshal.SizeOf(typeof(MonitorInfo)) };
+                    if (GetMonitorInfo(hMonitor, ref info))
+                    {
+                        return DeviceRectToDip(info.rcWork);
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return SystemParameters.WorkArea;
+    }
+
+    private Rect ResolveOwnerWindowRectDip(Rect fallback)
+    {
+        try
+        {
+            var ownerHwnd = Autodesk.Windows.ComponentManager.ApplicationWindow;
+            if (ownerHwnd != IntPtr.Zero && GetWindowRect(ownerHwnd, out var rect))
+            {
+                var dip = DeviceRectToDip(rect);
+                if (dip.Width >= 320 && dip.Height >= 240)
+                {
+                    return dip;
+                }
+            }
+        }
+        catch { }
+
+        return fallback;
+    }
+
+    private Rect DeviceRectToDip(NativeRect rect)
+    {
+        var source = PresentationSource.FromVisual(this);
+        if (source?.CompositionTarget is not null)
+        {
+            var m = source.CompositionTarget.TransformFromDevice;
+            var tl = m.Transform(new Point(rect.Left, rect.Top));
+            var br = m.Transform(new Point(rect.Right, rect.Bottom));
+            return new Rect(tl, br);
+        }
+
+        return new Rect(rect.Left, rect.Top, Math.Max(0, rect.Right - rect.Left), Math.Max(0, rect.Bottom - rect.Top));
+    }
+
+    private static double Clamp(double value, double min, double max) =>
+        value < min ? min : (value > max ? max : value);
+
+    private const uint MonitorDefaultToNearest = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public int cbSize;
+        public NativeRect rcMonitor;
+        public NativeRect rcWork;
+        public uint dwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfo lpmi);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out NativeRect lpRect);
 
     public static TranslationProgressWindow? ShowForSession(string title, string subtitle, int totalSteps, Action onCancel)
     {

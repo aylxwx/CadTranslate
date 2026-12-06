@@ -223,6 +223,47 @@ public sealed class TranslationHistoryService
         }
     }
 
+    public bool UpdateEntriesBatch(DrawingIdentity identity, IReadOnlyList<TranslationHistoryEntry> updatedEntries)
+    {
+        if (updatedEntries.Count == 0) return false;
+        var path = GetFilePath(identity);
+        var gate = FileLocks.GetOrAdd(path, _ => new object());
+        var changed = false;
+        lock (gate)
+        {
+            var doc = LoadUnlocked(identity, path);
+            var indexById = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (var i = 0; i < doc.Entries.Count; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(doc.Entries[i].Id))
+                {
+                    indexById[doc.Entries[i].Id] = i;
+                }
+            }
+
+            foreach (var updated in updatedEntries)
+            {
+                if (indexById.TryGetValue(updated.Id, out var idx))
+                {
+                    doc.Entries[idx] = updated;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                doc.UpdatedAt = DateTimeOffset.Now;
+                SaveUnlocked(doc, path);
+            }
+        }
+
+        if (changed)
+        {
+            NotifyChanged(identity.DrawingKey);
+        }
+        return changed;
+    }
+
     public void AppendEntries(DrawingIdentity identity, IReadOnlyList<TranslationHistoryEntry> entries)
     {
         if (entries.Count == 0)
@@ -364,12 +405,18 @@ public sealed class TranslationHistoryService
     {
         if (!File.Exists(path))
         {
+            // 若图纸刚从“未命名图纸”执行 SAVEAS 保存为正式路径，自动按 FingerprintGuid 继承未命名阶段的历史记录
+            var migrated = TryMigrateUnsavedHistoryUnlocked(identity, path);
+            if (migrated is not null)
+            {
+                return migrated;
+            }
             return CreateEmpty(identity);
         }
 
         try
         {
-            var raw = File.ReadAllText(path, Encoding.UTF8);
+            var raw = AtomicFileStore.ReadAllTextWithRetry(path);
             var loaded = JsonSerializer.Deserialize<DrawingHistoryDocument>(raw, AppSettings.JsonOptions);
             if (loaded is not null)
             {
@@ -380,6 +427,15 @@ public sealed class TranslationHistoryService
                 return loaded;
             }
         }
+        catch (IOException)
+        {
+            // 瞬态文件锁不备份、不覆盖原文件
+            return CreateEmpty(identity);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return CreateEmpty(identity);
+        }
         catch
         {
             TryBackupCorruptFile(path);
@@ -388,21 +444,51 @@ public sealed class TranslationHistoryService
         return CreateEmpty(identity);
     }
 
+    private DrawingHistoryDocument? TryMigrateUnsavedHistoryUnlocked(DrawingIdentity identity, string targetPath)
+    {
+        if (string.IsNullOrWhiteSpace(identity.DrawingPath) || string.IsNullOrWhiteSpace(identity.FingerprintGuid))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (!Directory.Exists(_historyDirectory)) return null;
+            var expectedHash = AuditLogger.Hash("unsaved:" + identity.FingerprintGuid.Trim().Trim('{', '}').ToLowerInvariant());
+            var candidate = Directory.GetFiles(_historyDirectory, $"unsaved_*_{expectedHash}.json", SearchOption.TopDirectoryOnly)
+                .OrderByDescending(File.GetLastWriteTimeUtc)
+                .FirstOrDefault();
+            if (string.IsNullOrWhiteSpace(candidate) || !File.Exists(candidate))
+            {
+                return null;
+            }
+
+            var raw = AtomicFileStore.ReadAllTextWithRetry(candidate);
+            var loaded = JsonSerializer.Deserialize<DrawingHistoryDocument>(raw, AppSettings.JsonOptions);
+            if (loaded is null || loaded.Entries is null || loaded.Entries.Count == 0)
+            {
+                return null;
+            }
+
+            loaded.DrawingKey = identity.DrawingKey;
+            loaded.DrawingName = identity.DrawingName;
+            loaded.DrawingPath = identity.DrawingPath;
+            loaded.FingerprintGuid = identity.FingerprintGuid;
+            loaded.UpdatedAt = DateTimeOffset.Now;
+            SaveUnlocked(loaded, targetPath);
+            return loaded;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private void SaveUnlocked(DrawingHistoryDocument document, string path)
     {
         Directory.CreateDirectory(_historyDirectory);
-        var temp = path + ".tmp";
         var json = JsonSerializer.Serialize(document, AppSettings.JsonOptions);
-        File.WriteAllText(temp, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        if (File.Exists(path))
-        {
-            File.Copy(temp, path, overwrite: true);
-            File.Delete(temp);
-        }
-        else
-        {
-            File.Move(temp, path);
-        }
+        AtomicFileStore.WriteAllTextAtomic(path, json);
     }
 
     private void TryBackupCorruptFile(string path)

@@ -37,6 +37,7 @@ public sealed class BatchTranslationWindow : Window
     private readonly ProgressBar _batchProgress = new() { Minimum = 0, Maximum = 100, Value = 0, Height = 10 };
     private readonly TextBlock _batchStatusText = new();
     private readonly DataGrid _batchResultGrid = new();
+    private Button _preScanBatchBtn = null!;
     private Button _startBatchBtn = null!;
     private Button _cancelBatchBtn = null!;
     private Button _openOutDirBtn = null!;
@@ -252,12 +253,15 @@ public sealed class BatchTranslationWindow : Window
         var progStack = new StackPanel();
         var actionRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
         var btns = new StackPanel { Orientation = Orientation.Horizontal };
-        _openOutDirBtn = UiTheme.Button("打开输出目录", (_, _) => OpenOutputFolder(), ButtonKind.Secondary, 114);
+        _openOutDirBtn = UiTheme.Button("打开输出目录", (_, _) => OpenOutputFolder(), ButtonKind.Secondary, 108);
         _openOutDirBtn.IsEnabled = false;
-        _cancelBatchBtn = UiTheme.Button("中止批处理", (_, _) => _batchCts?.Cancel(), ButtonKind.Danger, 102);
+        _preScanBatchBtn = UiTheme.Button("预估费用/续传", (_, _) => _ = PreScanMultiDwgBatchAsync(), ButtonKind.Secondary, 114);
+        _preScanBatchBtn.ToolTip = "零 API 消耗扫描全部 DWG，预估去重后待译句数、Token 消耗及断点续传可复用条数";
+        _cancelBatchBtn = UiTheme.Button("中止批处理", (_, _) => _batchCts?.Cancel(), ButtonKind.Danger, 96);
         _cancelBatchBtn.IsEnabled = false;
-        _startBatchBtn = UiTheme.Button("开始多图纸后台批量翻译", (_, _) => _ = RunMultiDwgBatchAsync(), ButtonKind.Primary, 196);
+        _startBatchBtn = UiTheme.Button("开始多图纸批量翻译", (_, _) => _ = RunMultiDwgBatchAsync(), ButtonKind.Primary, 156);
         btns.Children.Add(_openOutDirBtn);
+        btns.Children.Add(_preScanBatchBtn);
         btns.Children.Add(_cancelBatchBtn);
         btns.Children.Add(_startBatchBtn);
         DockPanel.SetDock(btns, Dock.Right);
@@ -347,9 +351,10 @@ public sealed class BatchTranslationWindow : Window
 
     private void ExecuteSingleDrawingFullTranslate()
     {
-        if (_document is null || !TranslationSessionRegistry.IsDocumentReadyForWrite(_document))
+        // CADTRANSLATEALL 本身作为同步模态命令运行，允许当前命令活跃状态
+        if (_document is null || !TranslationSessionRegistry.IsDocumentReadyForWrite(_document, allowActiveCommand: true))
         {
-            MessageBox.Show(this, "当前没有空闲可写的活动图纸，请先在 AutoCAD 中结束其他命令。", Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, "当前没有可用的活动图纸，请先打开图纸或等待现有翻译任务结束。", Title, MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -360,7 +365,7 @@ public sealed class BatchTranslationWindow : Window
             return;
         }
 
-        // 同步保存图块穿透与保护词配置
+        // 同步保存图块穿透与保护词配置（完整保留其他所有 TranslationSettings 字段）
         var current = AppSettings.Load();
         var updatedSettings = new AppSettings
         {
@@ -387,7 +392,9 @@ public sealed class BatchTranslationWindow : Window
                 IncludeMLeaders = current.Translation.IncludeMLeaders,
                 IncludeBlockAttributes = current.Translation.IncludeBlockAttributes,
                 PenetrateBlockDefinitions = _incBlocksCheck.IsChecked == true,
+                ClonePenetratedBlocksLocally = current.Translation.ClonePenetratedBlocksLocally,
                 ProtectedKeywords = (_protectedKeywordsBox.Text ?? string.Empty).Trim(),
+                OfflineUnmatchedPolicy = current.Translation.OfflineUnmatchedPolicy,
                 IncludeDimensions = current.Translation.IncludeDimensions,
                 ShowProgressWindow = current.Translation.ShowProgressWindow,
                 PreviewBeforeApply = current.Translation.PreviewBeforeApply
@@ -421,15 +428,18 @@ public sealed class BatchTranslationWindow : Window
 
         if (collected.TextAndBlockIds.Count > 0)
         {
-            TranslationCoordinator.Run(_document, collected.TextAndBlockIds, TranslationMode.NormalText);
-        }
-        if (collected.TableIds.Count > 0 && collected.TextAndBlockIds.Count == 0)
-        {
-            TableTranslationCoordinator.Run(_document, collected.TableIds);
+            Action? chainTables = collected.TableIds.Count > 0
+                ? () => TableTranslationCoordinator.Run(_document, collected.TableIds)
+                : null;
+            TranslationCoordinator.Run(_document, collected.TextAndBlockIds, TranslationMode.NormalText, onSessionCompleted: chainTables);
+            if (collected.TableIds.Count > 0)
+            {
+                _document.Editor.WriteMessage($"\n已启动全图 {collected.TextAndBlockIds.Count} 个文字/图块对象的翻译，完成后将自动衔接翻译其余 {collected.TableIds.Count} 张原生表格。\n");
+            }
         }
         else if (collected.TableIds.Count > 0)
         {
-            _document.Editor.WriteMessage($"\n已启动全图 {collected.TextAndBlockIds.Count} 个文字/图块对象的翻译（另检测到 {collected.TableIds.Count} 张原生表格，文字完成后可点击“翻译表格”或再次运行仅勾选表格完成）。\n");
+            TableTranslationCoordinator.Run(_document, collected.TableIds);
         }
     }
 
@@ -460,6 +470,72 @@ public sealed class BatchTranslationWindow : Window
         }
     }
 
+    private async Task PreScanMultiDwgBatchAsync()
+    {
+        var folder = (_sourceFolderBox.Text ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+        {
+            MessageBox.Show(this, "请先选择有效的 DWG 图纸源文件夹。", Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        _batchCts = new CancellationTokenSource();
+        _preScanBatchBtn.IsEnabled = false;
+        _startBatchBtn.IsEnabled = false;
+        _cancelBatchBtn.IsEnabled = true;
+        _batchProgress.Value = 2;
+
+        try
+        {
+            var options = new BatchTranslationJobOptions(
+                SourceFolder: folder,
+                IncludeSubfolders: _includeSubfoldersCheck.IsChecked == true,
+                OverwriteWithBackup: _overwriteBackupRadio.IsChecked == true,
+                OutputFolder: folder.TrimEnd('\\', '/') + "_Translated",
+                AutoFixShxFontRisks: _autoFixFontsCheck.IsChecked == true,
+                Settings: AppSettings.Load());
+
+            var pre = await SideDatabaseBatchProcessor.PreScanBatchAsync(
+                Dispatcher,
+                options,
+                (msg, step, total) =>
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        _batchStatusText.Foreground = UiTheme.TextSecondary;
+                        _batchStatusText.Text = msg;
+                        _batchProgress.Maximum = Math.Max(1, total);
+                        _batchProgress.Value = Math.Min(total, Math.Max(1, step));
+                    }));
+                },
+                _batchCts.Token);
+
+            _batchProgress.Value = _batchProgress.Maximum;
+            _batchStatusText.Foreground = UiTheme.AccentText;
+            var resumePart = pre.CheckpointRestoredCount > 0 ? $"，断点续传可免重译 {pre.CheckpointRestoredCount} 句" : string.Empty;
+            _batchStatusText.Text =
+                $"预估完成：{pre.ReadableFiles}/{pre.TotalFiles} 张图纸，共 {pre.TotalTextAndCellInstances} 处文字 → 全局去重 {pre.UniquePhrasesCount} 句（本地秒中 {pre.LocalFastPathHits} 句{resumePart}，待请求 API {pre.PendingApiPhrases} 句 / 约 {pre.EstimatedApiBatches} 批，预估输入 {pre.EstimatedInputTokens:N0} + 输出 {pre.EstimatedOutputTokens:N0} Tokens）。";
+        }
+        catch (OperationCanceledException)
+        {
+            _batchStatusText.Foreground = UiTheme.Warning;
+            _batchStatusText.Text = "预估扫描已取消。";
+        }
+        catch (Exception ex)
+        {
+            _batchStatusText.Foreground = UiTheme.Danger;
+            _batchStatusText.Text = $"预估扫描失败：{ex.Message}";
+        }
+        finally
+        {
+            _batchCts?.Dispose();
+            _batchCts = null;
+            _preScanBatchBtn.IsEnabled = true;
+            _startBatchBtn.IsEnabled = true;
+            _cancelBatchBtn.IsEnabled = false;
+        }
+    }
+
     private async Task RunMultiDwgBatchAsync()
     {
         var folder = (_sourceFolderBox.Text ?? string.Empty).Trim();
@@ -481,6 +557,7 @@ public sealed class BatchTranslationWindow : Window
         }
 
         _batchCts = new CancellationTokenSource();
+        _preScanBatchBtn.IsEnabled = false;
         _startBatchBtn.IsEnabled = false;
         _cancelBatchBtn.IsEnabled = true;
         _openOutDirBtn.IsEnabled = false;
@@ -515,14 +592,16 @@ public sealed class BatchTranslationWindow : Window
             _openOutDirBtn.IsEnabled = Directory.Exists(summary.OutputDirectory);
             _batchProgress.Value = _batchProgress.Maximum;
             _batchResultGrid.ItemsSource = summary.FileResults;
-            _batchStatusText.Foreground = UiTheme.Success;
+            _batchStatusText.Foreground = summary.FailedFiles == 0 && summary.FailedApiChunks == 0 ? UiTheme.Success : UiTheme.Warning;
+            var resumeInfo = summary.CheckpointRestoredCount > 0 ? $"，断点续传 {summary.CheckpointRestoredCount} 句" : string.Empty;
+            var failedChunkInfo = summary.FailedApiChunks > 0 ? $"（{summary.FailedApiChunks} 个 API 批次失败，已保留断点，重跑可自动续传）" : string.Empty;
             _batchStatusText.Text =
-                $"批处理完成！成功 {summary.SucceededFiles}/{summary.TotalFiles} 张，写回 {summary.TotalAppliedItems} 处（全局去重 {summary.UniquePhrasesCount} 句，记忆库/词库秒中 {summary.MemoryAndGlossaryHits} 句）。已生成汇总报告 Excel。";
+                $"批处理完成！成功 {summary.SucceededFiles}/{summary.TotalFiles} 张，写回 {summary.TotalAppliedItems} 处（去重 {summary.UniquePhrasesCount} 句，秒中 {summary.MemoryAndGlossaryHits} 句{resumeInfo}）。{failedChunkInfo}已生成汇总报告 Excel。";
         }
         catch (OperationCanceledException)
         {
             _batchStatusText.Foreground = UiTheme.Warning;
-            _batchStatusText.Text = "批量翻译已由用户安全中止（已完成保存的图纸与记忆库记录均已保留）。";
+            _batchStatusText.Text = "批量翻译已由用户安全中止（已完成批次已写入断点续传缓存，重跑将自动复用免重复计费）。";
         }
         catch (Exception ex)
         {
@@ -533,6 +612,7 @@ public sealed class BatchTranslationWindow : Window
         {
             _batchCts?.Dispose();
             _batchCts = null;
+            _preScanBatchBtn.IsEnabled = true;
             _startBatchBtn.IsEnabled = true;
             _cancelBatchBtn.IsEnabled = false;
         }

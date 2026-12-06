@@ -29,6 +29,12 @@ public static class ProviderValidation
 
     public static string? ValidateAndGetApiKey(AppSettings settings, string? overrideApiKey = null, bool requireOnlineConsent = true)
     {
+        // 纯本地离线模式 [灰度]：零网络请求，完全免 API Key、免接口地址、免在线发送权限。
+        if (ProviderTypes.IsLocalOffline(settings.Provider.Type))
+        {
+            return null;
+        }
+
         if (requireOnlineConsent && !settings.Privacy.AllowOnlineTranslation)
         {
             throw new InvalidOperationException("在线翻译尚未启用。请点击“翻译设置”开启“允许将选中的图纸文字发送至配置的在线服务”。");
@@ -207,7 +213,7 @@ public sealed class RestTranslationProvider : ITranslationProvider
                 throw;
             }
 
-            var delay = Math.Min(8000, settings.Translation.RetryBaseDelayMs * (1 << attempt));
+            var delay = Math.Min(8000, settings.Translation.RetryBaseDelayMs * (1 << Math.Min(attempt, 10)));
             await Task.Delay(delay + RuntimeCompatibility.NextRandom(0, 250), cancellationToken).ConfigureAwait(false);
         }
     }
@@ -243,10 +249,10 @@ public sealed class RestTranslationProvider : ITranslationProvider
 
         foreach (var item in array.EnumerateArray())
         {
-            var id = item.TryGetProperty("id", out var idProp) ? idProp.GetString() ?? string.Empty : string.Empty;
-            var status = item.TryGetProperty("status", out var statusValue) ? statusValue.GetString() : "success";
-            var text = item.TryGetProperty("translatedText", out var textValue) ? textValue.GetString() : null;
-            var errorMessage = item.TryGetProperty("errorMessage", out var errValue) ? errValue.GetString() : null;
+            var id = OpenAiCompatibleTranslationProvider.ReadJsonStringOrNumber(item, "id") ?? string.Empty;
+            var status = OpenAiCompatibleTranslationProvider.ReadJsonStringOrNumber(item, "status") ?? "success";
+            var text = OpenAiCompatibleTranslationProvider.ReadJsonStringOrNumber(item, "translatedText");
+            var errorMessage = OpenAiCompatibleTranslationProvider.ReadJsonStringOrNumber(item, "errorMessage");
             results.Add(new TranslationResultItem(
                 id,
                 text,
@@ -296,8 +302,11 @@ public sealed class RestTranslationProvider : ITranslationProvider
                 Translation = new TranslationSettings
                 {
                     MaxRetries = 0,
-                    Discipline = settings.Translation.Discipline
+                    Discipline = settings.Translation.Discipline,
+                    DrawingStandard = settings.Translation.DrawingStandard,
+                    UsUppercaseStyle = settings.Translation.UsUppercaseStyle
                 },
+                GlossaryPath = settings.GlossaryPath,
                 Privacy = new PrivacySettings { AllowOnlineTranslation = true }
             };
 
@@ -310,6 +319,26 @@ public sealed class RestTranslationProvider : ITranslationProvider
 
             var request = new[] { new TranslationRequestItem("probe-1", sampleText, null, "A-TEXT", "DBText") };
             IReadOnlyList<TranslationResultItem> results;
+            if (ProviderTypes.IsLocalOffline(testSettings.Provider.Type))
+            {
+                var offline = new LocalOfflineTranslationProvider();
+                results = await offline.TranslateAsync(request, testSettings, cancellationToken).ConfigureAwait(false);
+                sw.Stop();
+                var offlineSample = results.FirstOrDefault()?.TranslatedText;
+                if (string.IsNullOrWhiteSpace(offlineSample))
+                {
+                    return new ConnectionTestResult(false, "纯本地离线引擎未返回样例译文，请检查内置词库是否完整。", sw.ElapsedMilliseconds);
+                }
+
+                var glossaryCount = new GlossaryService().LoadDocument(testSettings.ResolveGlossaryPath()).Terms.Count(t => t.Enabled);
+                var enDictCount = NonAiEnglishDictionary.Instance.EntryCount;
+                var tmCount = TranslationMemoryService.Default.LoadAllSnapshot().Count;
+                return new ConnectionTestResult(
+                    true,
+                    $"非AI翻译 [灰度] 就绪（{sw.ElapsedMilliseconds} ms，无需 API，支持中英互译，不支持长句；专业词库 {glossaryCount:N0} 条 + 独立英文词库 {enDictCount:N0} 条 + 记忆库 {tmCount:N0} 条），样例：{sampleText} → {offlineSample}",
+                    sw.ElapsedMilliseconds,
+                    offlineSample);
+            }
             if (string.Equals(testSettings.Provider.Type, "openai-compatible", StringComparison.OrdinalIgnoreCase))
             {
                 var openAi = new OpenAiCompatibleTranslationProvider();

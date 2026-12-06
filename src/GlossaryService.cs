@@ -14,7 +14,7 @@ public sealed class GlossaryService
         Path.Combine("Resources", "glossary.default.json")
     };
 
-    private static readonly Regex FormatTokenSpanRegex = new(@"\[\[CAD_FMT_\d{4}\]\]", RegexOptions.Compiled);
+    private static readonly Regex FormatTokenSpanRegex = new(@"\[\[CAD_FMT_\d{4}\]\]|\[\[[TG]\d+\]\]", RegexOptions.Compiled);
 
     private static readonly object CacheSync = new();
     private static CachedDocumentEntry? _documentCache;
@@ -81,9 +81,10 @@ public sealed class GlossaryService
         }
 
         GlossaryDocument document;
+        var cacheLoadedDocument = true;
         try
         {
-            var json = File.ReadAllText(resolved, Encoding.UTF8);
+            var json = AtomicFileStore.ReadAllTextWithRetry(resolved);
             document = ParseDocumentJson(json);
             LastLoadWarning = null;
 
@@ -112,10 +113,17 @@ public sealed class GlossaryService
                 }
             }
         }
+        catch (IOException ex)
+        {
+            // 瞬态文件锁失败绝不误判文件损坏，也不把默认词库缓存到真实文件时间戳下
+            cacheLoadedDocument = false;
+            LastLoadWarning = $"词库文件暂时被占用（{ex.Message}），本次临时使用内置词库。";
+            document = CreateDefaultDocument();
+        }
         catch (Exception ex)
         {
-            // 词库文件损坏：先备份原文件，再在内存中使用内置词库，并记录警告供界面提示，
-            // 避免用户在词库管理中保存时用“默认词库”覆盖掉自己的自定义词条而无法找回。
+            // 词库文件真正解析失败：先备份原文件，再在内存中使用内置词库，不覆盖磁盘且不绑定真实文件时间戳
+            cacheLoadedDocument = false;
             var backupPath = BackupCorruptFile(resolved);
             LastLoadWarning = backupPath is null
                 ? $"词库文件 {resolved} 解析失败（{ex.Message}），本次临时使用内置词库。"
@@ -123,9 +131,12 @@ public sealed class GlossaryService
             document = CreateDefaultDocument();
         }
 
-        lock (CacheSync)
+        if (cacheLoadedDocument)
         {
-            _documentCache = new CachedDocumentEntry(resolved, stamp, document);
+            lock (CacheSync)
+            {
+                _documentCache = new CachedDocumentEntry(resolved, stamp, document);
+            }
         }
 
         return document;
@@ -214,7 +225,7 @@ public sealed class GlossaryService
         var usCategoryIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var euCategoryIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        var categoryById = document.Categories.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
+        var categoryById = BuildCategoryLookupSafe(document.Categories);
         foreach (var category in document.Categories)
         {
             if (!enabledCategoryIds.Contains(category.Id))
@@ -255,49 +266,66 @@ public sealed class GlossaryService
 
         var isZhToEn = string.Equals(sourceLanguage, "zh", StringComparison.OrdinalIgnoreCase) &&
                        string.Equals(targetLanguage, "en", StringComparison.OrdinalIgnoreCase);
+        var isEnToZh = string.Equals(sourceLanguage, "en", StringComparison.OrdinalIgnoreCase) &&
+                       string.Equals(targetLanguage, "zh", StringComparison.OrdinalIgnoreCase);
 
-        return document.Terms
-            .Where(x => x.Enabled && enabledCategoryIds.Contains(x.CategoryId))
-            .Where(x =>
-            {
-                // 避免美标与欧标专属缩写/楼层词互相冲突
-                if (std == DrawingStandards.Us && euCategoryIds.Contains(x.CategoryId)) return false;
-                if (std == DrawingStandards.Eu && usCategoryIds.Contains(x.CategoryId)) return false;
-                if (std == DrawingStandards.Gb && isZhToEn && (usCategoryIds.Contains(x.CategoryId) || euCategoryIds.Contains(x.CategoryId)))
-                {
-                    return false;
-                }
-                return true;
-            })
-            .Select(x =>
-            {
-                var source = GetLanguageField(x, sourceLanguage, std).Trim();
-                var target = GetLanguageField(x, targetLanguage, std).Trim();
-                var effectivePriority = x.Priority;
-                if (boostedCategoryIds.Contains(x.CategoryId))
-                {
-                    effectivePriority += 50;
-                }
-                if ((std == DrawingStandards.Us && usCategoryIds.Contains(x.CategoryId)) ||
-                    (std == DrawingStandards.Eu && euCategoryIds.Contains(x.CategoryId)))
-                {
-                    effectivePriority += 60;
-                }
-                if ((std == DrawingStandards.Us && !string.IsNullOrWhiteSpace(x.EnUs)) ||
-                    (std == DrawingStandards.Eu && !string.IsNullOrWhiteSpace(x.EnEu)))
-                {
-                    effectivePriority += 30;
-                }
+        var active = new List<GlossaryTerm>();
+        foreach (var x in document.Terms)
+        {
+            if (!x.Enabled || !enabledCategoryIds.Contains(x.CategoryId)) continue;
 
-                return new GlossaryTerm(
-                    source,
-                    target,
-                    effectivePriority,
-                    !string.IsNullOrWhiteSpace(source) && !string.IsNullOrWhiteSpace(target),
-                    x.Id,
-                    x.CategoryId);
-            })
-            .Where(x => x.Enabled)
+            // 避免美标与欧标专属缩写/楼层词互相冲突
+            if (std == DrawingStandards.Us && euCategoryIds.Contains(x.CategoryId)) continue;
+            if (std == DrawingStandards.Eu && usCategoryIds.Contains(x.CategoryId)) continue;
+            if (std == DrawingStandards.Gb && isZhToEn && (usCategoryIds.Contains(x.CategoryId) || euCategoryIds.Contains(x.CategoryId)))
+            {
+                continue;
+            }
+
+            var target = GetLanguageField(x, targetLanguage, std).Trim();
+            if (string.IsNullOrWhiteSpace(target)) continue;
+
+            var effectivePriority = x.Priority;
+            if (boostedCategoryIds.Contains(x.CategoryId)) effectivePriority += 50;
+            if ((std == DrawingStandards.Us && usCategoryIds.Contains(x.CategoryId)) ||
+                (std == DrawingStandards.Eu && euCategoryIds.Contains(x.CategoryId)))
+            {
+                effectivePriority += 60;
+            }
+            if ((std == DrawingStandards.Us && !string.IsNullOrWhiteSpace(x.EnUs)) ||
+                (std == DrawingStandards.Eu && !string.IsNullOrWhiteSpace(x.EnEu)))
+            {
+                effectivePriority += 30;
+            }
+
+            var primarySource = GetLanguageField(x, sourceLanguage, std).Trim();
+            if (!string.IsNullOrWhiteSpace(primarySource))
+            {
+                active.Add(new GlossaryTerm(primarySource, target, effectivePriority, true, x.Id, x.CategoryId));
+            }
+
+            // 英译中双向增强：除当前标准主英文外，一并索引其余兼容标准英文变体（如 Drawing Title / Sheet Title / Drawn By / Verify in Field）
+            if (isEnToZh)
+            {
+                var seenVariants = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrWhiteSpace(primarySource)) seenVariants.Add(primarySource);
+
+                var extraCandidates = new List<string>();
+                if (!string.IsNullOrWhiteSpace(x.En)) extraCandidates.Add(x.En.Trim());
+                if (std != DrawingStandards.Eu && !string.IsNullOrWhiteSpace(x.EnUs)) extraCandidates.Add(x.EnUs.Trim());
+                if (std != DrawingStandards.Us && !string.IsNullOrWhiteSpace(x.EnEu)) extraCandidates.Add(x.EnEu.Trim());
+
+                foreach (var alt in extraCandidates)
+                {
+                    if (seenVariants.Add(alt))
+                    {
+                        active.Add(new GlossaryTerm(alt, target, effectivePriority - 5, true, x.Id, x.CategoryId));
+                    }
+                }
+            }
+        }
+
+        return active
             .OrderByDescending(x => x.Source.Length)
             .ThenByDescending(x => x.Priority)
             .ThenBy(x => x.Id, StringComparer.Ordinal)
@@ -333,17 +361,7 @@ public sealed class GlossaryService
             CreateBackup(resolved);
         }
 
-        var temp = resolved + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(document, AppSettings.JsonOptions), Encoding.UTF8);
-        if (File.Exists(resolved))
-        {
-            File.Copy(temp, resolved, true);
-            File.Delete(temp);
-        }
-        else
-        {
-            File.Move(temp, resolved);
-        }
+        AtomicFileStore.WriteAllTextAtomic(resolved, JsonSerializer.Serialize(document, AppSettings.JsonOptions), new UTF8Encoding(false));
 
         InvalidateCache();
     }
@@ -514,12 +532,12 @@ public sealed class GlossaryService
 
     public static void ExportCsv(string filePath, GlossaryDocument document)
     {
-        var categoryMap = document.Categories.ToDictionary(x => x.Id, x => x.Name, StringComparer.OrdinalIgnoreCase);
+        var categoryMap = BuildCategoryLookupSafe(document.Categories);
         var sb = new StringBuilder();
         sb.AppendLine("分类,中文,通用英文,美标英文,欧标英文,俄文,优先级,启用");
         foreach (var term in document.Terms)
         {
-            var categoryName = categoryMap.TryGetValue(term.CategoryId, out var name) ? name : "未分类";
+            var categoryName = categoryMap.TryGetValue(term.CategoryId, out var catObj) ? catObj.Name : "未分类";
             sb.Append(EscapeCsv(categoryName)).Append(',');
             sb.Append(EscapeCsv(term.Zh)).Append(',');
             sb.Append(EscapeCsv(term.En)).Append(',');
@@ -629,7 +647,10 @@ public sealed class GlossaryService
     {
         var isBuiltinDerived = !string.IsNullOrWhiteSpace(userDoc.BuiltinVersion) ||
                                userDoc.Categories.Any(c => c.IsBuiltIn) ||
-                               userDoc.Terms.Any(t => t.IsBuiltIn);
+                               userDoc.Terms.Any(t => t.IsBuiltIn) ||
+                               (userDoc.Terms.Count >= 1000 &&
+                                userDoc.Categories.Any(c => c.Name == "建筑专业") &&
+                                userDoc.Categories.Any(c => c.Name == "结构专业"));
         if (!isBuiltinDerived)
         {
             return false;
@@ -644,10 +665,13 @@ public sealed class GlossaryService
 
         var changed = false;
         var existingCatIds = new HashSet<string>(userDoc.Categories.Select(c => c.Id), StringComparer.OrdinalIgnoreCase);
+        var existingCatNames = new HashSet<string>(userDoc.Categories.Select(c => c.Name ?? string.Empty), StringComparer.OrdinalIgnoreCase);
         foreach (var cat in builtin.Categories)
         {
-            if (existingCatIds.Add(cat.Id))
+            if (!existingCatIds.Contains(cat.Id) && !existingCatNames.Contains(cat.Name))
             {
+                existingCatIds.Add(cat.Id);
+                existingCatNames.Add(cat.Name);
                 userDoc.Categories.Add(new GlossaryCategory
                 {
                     Id = cat.Id,
@@ -662,17 +686,33 @@ public sealed class GlossaryService
         }
 
         var userTermsById = new Dictionary<string, GlossaryEntry>(StringComparer.OrdinalIgnoreCase);
+        var userTermsByZh = new Dictionary<string, GlossaryEntry>(StringComparer.OrdinalIgnoreCase);
         foreach (var t in userDoc.Terms)
         {
             if (!string.IsNullOrWhiteSpace(t.Id) && !userTermsById.ContainsKey(t.Id))
             {
                 userTermsById[t.Id] = t;
             }
+            var zhKey = (t.Zh ?? string.Empty).Trim();
+            if (zhKey.Length > 0 && !userTermsByZh.ContainsKey(zhKey))
+            {
+                userTermsByZh[zhKey] = t;
+            }
         }
 
         foreach (var bt in builtin.Terms)
         {
-            if (userTermsById.TryGetValue(bt.Id, out var existing))
+            GlossaryEntry? existing = null;
+            if (!userTermsById.TryGetValue(bt.Id, out existing))
+            {
+                var btZh = (bt.Zh ?? string.Empty).Trim();
+                if (btZh.Length > 0)
+                {
+                    userTermsByZh.TryGetValue(btZh, out existing);
+                }
+            }
+
+            if (existing is not null)
             {
                 if (string.IsNullOrWhiteSpace(existing.EnUs) && !string.IsNullOrWhiteSpace(bt.EnUs))
                 {
@@ -684,14 +724,26 @@ public sealed class GlossaryService
                     existing.EnEu = bt.EnEu;
                     changed = true;
                 }
+                if (string.IsNullOrWhiteSpace(existing.Ru) && !string.IsNullOrWhiteSpace(bt.Ru))
+                {
+                    existing.Ru = bt.Ru;
+                    changed = true;
+                }
             }
             else
             {
-                userDoc.Terms.Add(new GlossaryEntry
+                var builtinCatName = builtin.Categories.FirstOrDefault(bc => bc.Id == bt.CategoryId)?.Name;
+                var matchedCat = !string.IsNullOrWhiteSpace(builtinCatName)
+                    ? userDoc.Categories.FirstOrDefault(c => string.Equals(c.Name, builtinCatName, StringComparison.OrdinalIgnoreCase))
+                    : null;
+                var targetCatId = existingCatIds.Contains(bt.CategoryId)
+                    ? bt.CategoryId
+                    : matchedCat?.Id ?? bt.CategoryId;
+                var added = new GlossaryEntry
                 {
                     Id = bt.Id,
-                    CategoryId = bt.CategoryId,
-                    Zh = bt.Zh,
+                    CategoryId = targetCatId,
+                    Zh = bt.Zh ?? string.Empty,
                     En = bt.En,
                     EnUs = bt.EnUs,
                     EnEu = bt.EnEu,
@@ -699,8 +751,14 @@ public sealed class GlossaryService
                     Priority = bt.Priority,
                     Enabled = bt.Enabled,
                     IsBuiltIn = true
-                });
-                userTermsById[bt.Id] = bt;
+                };
+                userDoc.Terms.Add(added);
+                userTermsById[bt.Id] = added;
+                var addedZh = (added.Zh ?? string.Empty).Trim();
+                if (addedZh.Length > 0 && !userTermsByZh.ContainsKey(addedZh))
+                {
+                    userTermsByZh[addedZh] = added;
+                }
                 changed = true;
             }
         }
@@ -711,7 +769,11 @@ public sealed class GlossaryService
             changed = true;
         }
 
-        userDoc.BuiltinVersion = builtin.BuiltinVersion;
+        if (!string.Equals(userDoc.BuiltinVersion, builtin.BuiltinVersion, StringComparison.Ordinal))
+        {
+            userDoc.BuiltinVersion = builtin.BuiltinVersion;
+            changed = true;
+        }
         return changed;
     }
 
@@ -776,9 +838,22 @@ public sealed class GlossaryService
         return null;
     }
 
+    private static Dictionary<string, GlossaryCategory> BuildCategoryLookupSafe(IReadOnlyList<GlossaryCategory> categories)
+    {
+        var map = new Dictionary<string, GlossaryCategory>(StringComparer.OrdinalIgnoreCase);
+        foreach (var cat in categories)
+        {
+            if (cat is not null && !string.IsNullOrWhiteSpace(cat.Id) && !map.ContainsKey(cat.Id))
+            {
+                map[cat.Id] = cat;
+            }
+        }
+        return map;
+    }
+
     private static HashSet<string> GetEffectivelyEnabledCategoryIds(IReadOnlyList<GlossaryCategory> categories)
     {
-        var byId = categories.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
+        var byId = BuildCategoryLookupSafe(categories);
         var enabled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var category in categories)
@@ -1055,7 +1130,13 @@ public sealed class GlossaryService
             return hints;
         }
 
-        private List<(int Start, int Length, GlossaryTerm Term)> FindNonOverlappingMatches(string text)
+        /// <summary>
+        /// 供纯本地离线引擎使用的最长词优先非重叠匹配列表（保护 [[CAD_FMT_XXXX]] 格式码不被截断）。
+        /// </summary>
+        public IReadOnlyList<(int Start, int Length, GlossaryTerm Term)> FindOfflineMatches(string text, bool allowSingleCharCjk = false) =>
+            FindNonOverlappingMatches(text, allowSingleCharCjk);
+
+        private List<(int Start, int Length, GlossaryTerm Term)> FindNonOverlappingMatches(string text, bool allowSingleCharCjk = false)
         {
             var blockedSpans = GetProtectedSpans(text);
             var cleanVisible = FormatTokenSpanRegex.Replace(text, string.Empty).Trim();
@@ -1082,9 +1163,9 @@ public sealed class GlossaryService
                         continue;
                     }
 
-                    // 单字中文词条（如“时/分/米/克/力/水/门”）禁止在长句中做子串替换，
-                    // 仅当整个可见文字等于该单字（例如孤立标注“梁”“柱”“门”）时才命中。
-                    if (len == 1 && CadTextFilter.ContainsCjk(term.Source) &&
+                    // 单字中文词条（如“时/分/米/克/力/水/门”）默认禁止在长句中做子串替换，
+                    // 仅当整个可见文字等于该单字（例如孤立标注“梁”“柱”“门”）或离线组合显式放行时才命中。
+                    if (!allowSingleCharCjk && len == 1 && CadTextFilter.ContainsCjk(term.Source) &&
                         !string.Equals(cleanVisible, term.Source, StringComparison.Ordinal))
                     {
                         continue;
@@ -1113,7 +1194,6 @@ public sealed class GlossaryService
                     }
 
                     candidates.Add((i, len, term));
-                    break;
                 }
             }
 
@@ -1196,6 +1276,11 @@ public sealed class GlossaryService
             return true;
         }
 
-        private static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+        // 严格限定 ASCII 字母/数字/下划线作为英文词边界，避免把紧邻汉字（如“采用C30混凝土”、“安装PVC管”）误判为英文单词内部字符
+        private static bool IsWordChar(char c) =>
+            (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') ||
+            c == '_';
     }
 }

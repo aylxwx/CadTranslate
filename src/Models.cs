@@ -309,6 +309,53 @@ public sealed record TextSpatialInfo(
     string OwnerKey = "",
     string CellKey = "");
 
+public static class ProviderTypes
+{
+    public const string OpenAiCompatible = "openai-compatible";
+    public const string Rest = "rest";
+    public const string LocalOffline = "local-offline";
+
+    public static string Normalize(string? value)
+    {
+        if (string.Equals(value, LocalOffline, StringComparison.OrdinalIgnoreCase))
+        {
+            return LocalOffline;
+        }
+        if (string.Equals(value, Rest, StringComparison.OrdinalIgnoreCase))
+        {
+            return Rest;
+        }
+        return OpenAiCompatible;
+    }
+
+    public static bool IsLocalOffline(string? value) =>
+        string.Equals(Normalize(value), LocalOffline, StringComparison.OrdinalIgnoreCase);
+
+    public static string GetDisplayName(string? value) => Normalize(value) switch
+    {
+        LocalOffline => "非AI翻译 [灰度]（仅词库与工程短语，不支持长句）",
+        Rest => "自定义 REST 中转接口",
+        _ => "OpenAI Compatible"
+    };
+}
+
+public static class OfflineUnmatchedPolicies
+{
+    public const string SkipSafe = "skip-safe";
+    public const string PreviewDraft = "preview-draft";
+
+    public static string Normalize(string? value) =>
+        string.Equals(value, PreviewDraft, StringComparison.OrdinalIgnoreCase)
+            ? PreviewDraft
+            : SkipSafe;
+
+    public static string GetDisplayName(string? value) => Normalize(value) switch
+    {
+        PreviewDraft => "草稿校对（短语部分命中时进校对窗人工微调，长句仍自动跳过）",
+        _ => "安全跳过（默认：仅写回完整命中项，长句与未覆盖词保持原文不动）"
+    };
+}
+
 public sealed record TranslationRequestItem(
     string Id,
     string Text,

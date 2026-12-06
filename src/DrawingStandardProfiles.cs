@@ -69,6 +69,7 @@ public static class DrawingStandardProfiles
             "Elevator (not Lift), Restroom / Toilet (not WC), Gypsum Board / GWB (not Plasterboard), Panelboard (not Distribution Board), Receptacle (not Socket Outlet), Grounding (not Earthing), " +
             "Sidewalk (not Footpath), Stormwater / Sanitary Sewer (not Surface/Foul Water), Standpipe / Fire Sprinkler, Egress / Fire-Rated, Cast-in-Place Concrete (CIP), Concrete Masonry Unit (CMU), Grade Beam, Footing, Shear Wall. " +
             "ABBREVIATIONS: For compact tags, callouts, schedules, and title blocks, prefer clean NCS shorthand without internal periods: TYP, VIF, UNO, NTS, AFF, FFE, TOC, TOS, BOF, FOC, OC, EW, T&B, CJ, EJ, GWB, CMU, CIP, RO, SIM, OPP, EQ, NIC, CL. For full DesignNoteParagraph sentences, keep concise imperative US blueprint prose. " +
+            "REBAR NOTATION (ACI 315 / NCS): Always keep universal diameter symbol %%c (never TSSD %%130-%%135) and NEVER use '@' for bar spacing; use '-200 O.C.' (e.g., %%c12-200 O.C., %%c8-100/200 O.C. (2-LEG), 4-%%c22, T&B E.W., BOT., TOP, STIRRUPS, TIES). Never convert metric mm bar diameters to imperial #4/#5 sizes. " +
             "FLOOR NUMBERING: Use US floor numbering (首层/一层 -> 1ST FLOOR or 1F; 二层 -> 2ND FLOOR or 2F; 地下一层 -> BASEMENT 1 or B1). " +
             caseRule + " " +
             "PUNCTUATION: Use clean ASCII English punctuation only (never leave Chinese full-width punctuation ，。；：（）). " +
@@ -84,6 +85,7 @@ public static class DrawingStandardProfiles
             "Distribution Board (DB, not Panelboard), Socket Outlet (not Receptacle), Earthing (not Grounding), Footpath / Kerb (not Sidewalk/Curb), " +
             "Foul Water / Surface Water (not Sanitary/Stormwater), Dry Riser / Wet Riser (not Standpipe), Extract Air (not Exhaust Air), Means of Escape, Fire Compartment, In-Situ Concrete (RC), Precast Concrete (PC). " +
             "ABBREVIATIONS: For compact tags, callouts, and schedules, prefer ISO/BS shorthand without trailing periods: TYP, UON, NTS, FFL, SSL, FGL, NGL, TOC, TOS, DPC, DPM, C/C, EW, T&B, RC, PC, DB, LV, SVP, RWP, MH, IC. For DesignNoteParagraph prose, use clear Sentence Case British engineering English. " +
+            "REBAR NOTATION (Eurocode 2 / BS 8666 / ISO 3766): Always keep universal diameter symbol %%c (never TSSD %%130-%%135) and NEVER use '@' for bar spacing; use '-200 c/c' (e.g., %%c12-200 c/c, %%c8-100/200 c/c (2-leg), 4-%%c22, T&B B/W, BTM, TOP, Links, Ties). " +
             "TYPOGRAPHY: Use UPPERCASE or Title Case for short room/drawing labels and Sentence Case for general design notes; use clean ASCII English punctuation only (never leave Chinese full-width punctuation). " +
             "FLOOR NUMBERING: Follow European floor numbering (首层/一层 -> Ground Floor (GF); 二层 -> First Floor (1F); 三层 -> Second Floor (2F); 地下一层 -> Basement 1 (B1)). " +
             SafetyRedlinePrompt;
@@ -94,6 +96,7 @@ public static class DrawingStandardProfiles
         return
             "DRAWING STANDARD: Chinese National Standard (GB/T 50001) international English blueprint style. " +
             "TERMINOLOGY & STYLE: Use concise, standard international engineering English faithful to Chinese GB design terminology (e.g., Post-Pour Strip, Parapet Wall, Apron, Flashing, Tie Column, Ring Beam, Seismic Grade, Fire Resistance Rating). " +
+            "REBAR NOTATION (ISO 3766 / International GB): Keep universal diameter symbol %%c (never TSSD %%130-%%135) and use '-200 c/c' instead of '@' for bar spacing (e.g., %%c12-200 c/c, %%c8-100/200 c/c (2-leg), 4-%%c22). " +
             "Use clean Title Case for short labels/titles and concise Sentence Case for design notes; use clean ASCII English punctuation only (never leave Chinese full-width punctuation). " +
             "FLOOR NUMBERING: Keep direct GB floor mapping (首层/一层 -> 1F / Ground Floor as context fits, 二层 -> 2F). " +
             SafetyRedlinePrompt;
@@ -109,6 +112,7 @@ public static class DrawingStandardProfiles
             "TOC -> 混凝土顶标高; TOS -> 钢构件顶标高; BOF -> 基础底标高; FOC -> 混凝土面; OC / O.C. -> 中心距; EW / E.W. -> 双向; T&B -> 顶底双层; " +
             "CJ -> 伸缩缝/控制缝; EJ -> 伸缩缝; GWB -> 石膏板; CMU -> 混凝土空心砌块; CIP -> 现浇混凝土; RO / R.O. -> 洞口毛尺寸; NIC -> 不在本合同范围内; SIM -> 类似; OPP -> 镜像/对称; EQ -> 均分. " +
             "US TERM MAPPING: Elevator -> 电梯; Restroom -> 卫生间; Panelboard -> 配电箱; Receptacle -> 插座; Grounding -> 接地; Drywall -> 轻钢龙骨石膏板隔墙; Sidewalk -> 人行道; Stormwater -> 雨水; Sanitary Sewer -> 污水管; Standpipe -> 消火栓立管; Egress -> 安全疏散. " +
+            "REBAR LOCALIZATION: Keep converted Chinese '@' spacing (e.g., %%c12@200, #4@8\") intact; translate T&B E.W. -> 双层双向, T&B -> 顶底双层, E.W. -> 双向, BOT. -> 底筋, TOP -> 面筋, STIRRUPS -> 箍筋, TIES -> 拉筋, CONT. -> 通长. Never convert #4/#5 or inches to mm. " +
             "FLOOR NUMBERING: US 1st Floor / Level 1 -> 首层（或一层）; 2nd Floor -> 二层; 3rd Floor -> 三层. " +
             "PUNCTUATION: Use standard Chinese full-width punctuation (，。；：（）、) in Chinese prose while preserving original numbers, dimensions, feet-inches, material grades, and code IDs verbatim. " +
             SafetyRedlinePrompt;
@@ -124,6 +128,7 @@ public static class DrawingStandardProfiles
             "DPC -> 防潮层; DPM -> 防潮膜; C/C / c/c -> 中心距; EW / B/W -> 双向; T&B -> 顶底双层; RC -> 钢筋混凝土; PC -> 预制混凝土; " +
             "DB -> 配电箱; MDB -> 总配电箱; LV -> 低压; SVP -> 污废水立管; RWP -> 雨水立管; MH -> 检查井; IC -> 检查口/小检查井; WHB -> 洗手盆; WC -> 卫生间. " +
             "EU TERM MAPPING: Lift -> 电梯; Plasterboard -> 石膏板; Screed -> 找平层; Blockwork -> 砌块墙; Earthing -> 接地; Socket Outlet -> 插座; Footpath -> 人行道; Foul Water -> 污水; Surface Water -> 雨水; Dry/Wet Riser -> 干式/湿式消防立管; Extract Air -> 排风; Means of Escape -> 安全疏散; Fire Compartment -> 防火分区; EI 60 / REI 120 -> 耐火极限标记（保留 EI 60 / REI 120 并在需要时译清含义）. " +
+            "REBAR LOCALIZATION: Keep converted Chinese '@' spacing (e.g., %%c12@200, %%c8@100/200(2)) intact; translate T&B B/W -> 双层双向, T&B -> 顶底双层, B/W -> 双向, BTM -> 底筋, TOP -> 面筋, Links -> 箍筋, Ties -> 拉筋, Cont. -> 通长. " +
             "FLOOR NUMBERING (EUROPEAN CONVENTION): Ground Floor / GF -> 首层（或一层）; 1st Floor / First Floor -> 二层; 2nd Floor / Second Floor -> 三层; Basement -> 地下室. " +
             "PUNCTUATION: Use standard Chinese full-width punctuation (，。；：（）、) in Chinese prose while preserving original numbers, SI units, concrete/rebar classes (C30/37, B500B), and EN/BS/ISO codes verbatim. " +
             SafetyRedlinePrompt;

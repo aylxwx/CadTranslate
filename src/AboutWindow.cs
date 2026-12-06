@@ -100,9 +100,12 @@ public sealed class AboutWindow : Window
         var stdSummary = std == DrawingStandards.Us
             ? $"{DrawingStandards.GetDisplayName(std)}（全大写：{(settings.Translation.UsUppercaseStyle ? "开" : "关")}）"
             : DrawingStandards.GetDisplayName(std);
+        var modelSummary = ProviderTypes.IsLocalOffline(settings.Provider.Type)
+            ? $"非AI翻译 [灰度]（支持中英互译，不支持长句 · 独立英文词库 {NonAiEnglishDictionary.Instance.EntryCount:N0} 条）"
+            : $"{settings.Provider.Type} · {(string.IsNullOrWhiteSpace(settings.Provider.Model) ? "未设置模型" : settings.Provider.Model)}";
         var rows = new (string Label, string Value)[]
         {
-            ("模型服务", $"{settings.Provider.Type} · {(string.IsNullOrWhiteSpace(settings.Provider.Model) ? "未设置模型" : settings.Provider.Model)}"),
+            ("模型服务", modelSummary),
             ("翻译方向", $"{settings.Provider.SourceLanguage.ToUpperInvariant()} → {settings.Provider.TargetLanguage.ToUpperInvariant()} · {EngineeringDisciplines.GetDisplayName(settings.Translation.Discipline)}"),
             ("图纸标准", stdSummary),
             ("内置/本地词库", $"{glossaryDoc.Categories.Count} 个分类 · {glossaryDoc.Terms.Count:N0} 条术语（启用 {glossaryDoc.Terms.Count(x => x.Enabled):N0} 条）"),

@@ -174,13 +174,20 @@ public static class CadTextAccess
                 if (transaction.GetObject(blockRef.BlockTableRecord, OpenMode.ForRead, false) is BlockTableRecord btr &&
                     IsSafePenetrableBlock(btr, settings?.ProtectedKeywords))
                 {
+                    var effectiveBtr = btr;
+                    // 安全局部克隆模式：当块定义存在其他未被选中的实例时，按选定实例克隆派生块定义，绝不误改全图未选图块
+                    if (settings?.ClonePenetratedBlocksLocally == true && depth == 0)
+                    {
+                        effectiveBtr = TryCloneBlockLocallyIfShared(transaction, blockRef, btr) ?? btr;
+                    }
+
                     penetratedBlockRefs.Add(id);
-                    if (visitedBlockDefs.Add(btr.ObjectId))
+                    if (visitedBlockDefs.Add(effectiveBtr.ObjectId))
                     {
                         var blockLabel = string.IsNullOrEmpty(ownerBlockName)
-                            ? (btr.Name ?? "Block")
-                            : $"{ownerBlockName}/{btr.Name}";
-                        foreach (ObjectId childId in btr)
+                            ? (effectiveBtr.Name ?? "Block")
+                            : $"{ownerBlockName}/{effectiveBtr.Name}";
+                        foreach (ObjectId childId in effectiveBtr)
                         {
                             CollectRecursive(
                                 transaction,
@@ -208,9 +215,71 @@ public static class CadTextAccess
         }
     }
 
+    private static BlockTableRecord? TryCloneBlockLocallyIfShared(
+        Transaction transaction,
+        BlockReference selectedBlockRef,
+        BlockTableRecord originalBtr)
+    {
+        try
+        {
+            var refIds = originalBtr.GetBlockReferenceIds(directOnly: true, forceValidity: true);
+            if (refIds is null || refIds.Count <= 1)
+            {
+                return null; // 全图仅此 1 个实例，直接编辑即可，无需克隆
+            }
+
+            var db = originalBtr.Database;
+            if (db is null) return null;
+            var bt = (BlockTable)transaction.GetObject(db.BlockTableId, OpenMode.ForWrite, false);
+
+            var baseName = string.IsNullOrWhiteSpace(originalBtr.Name) ? "Block" : originalBtr.Name;
+            var suffixIdx = 1;
+            var newName = $"{baseName}_TR";
+            while (bt.Has(newName) && suffixIdx < 999)
+            {
+                newName = $"{baseName}_TR{suffixIdx++}";
+            }
+            if (bt.Has(newName)) return null;
+
+            var clonedBtr = new BlockTableRecord
+            {
+                Name = newName,
+                Origin = originalBtr.Origin,
+                Units = originalBtr.Units,
+                Explodable = originalBtr.Explodable
+            };
+            var clonedBtrId = bt.Add(clonedBtr);
+            transaction.AddNewlyCreatedDBObject(clonedBtr, true);
+
+            var sourceEntIds = new ObjectIdCollection();
+            foreach (ObjectId childId in originalBtr)
+            {
+                if (childId.IsValid && !childId.IsErased)
+                {
+                    sourceEntIds.Add(childId);
+                }
+            }
+
+            if (sourceEntIds.Count > 0)
+            {
+                var idMap = new IdMapping();
+                db.DeepCloneObjects(sourceEntIds, clonedBtrId, idMap, false);
+            }
+
+            selectedBlockRef.UpgradeOpen();
+            selectedBlockRef.BlockTableRecord = clonedBtrId;
+            selectedBlockRef.RecordGraphicsModified(true);
+            return clonedBtr;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static bool IsSafePenetrableBlock(BlockTableRecord btr, string? protectedKeywords = null)
     {
-        if (btr.IsLayout || btr.IsFromExternalReference || btr.IsFromOverlayReference || btr.IsAnonymous)
+        if (btr.IsLayout || btr.IsFromExternalReference || btr.IsFromOverlayReference || btr.IsDependent || btr.IsAnonymous)
         {
             return false;
         }
@@ -241,10 +310,19 @@ public static class CadTextAccess
                 continue;
             }
 
-            if (!indicesByOwner.TryGetValue(snap.OwnerId, out var spatialIndex))
+            // 块属性的 OwnerId 是 BlockReference，需追溯父块所在空间容器（如模型空间/布局）才能检测图签边框格子
+            var spaceOwnerId = snap.OwnerId;
+            if (string.Equals(snap.ObjectType, "Attribute", StringComparison.OrdinalIgnoreCase) &&
+                transaction.GetObject(snap.OwnerId, OpenMode.ForRead, false) is BlockReference attParentBlock &&
+                attParentBlock.OwnerId.IsValid)
             {
-                spatialIndex = BuildPseudoTableIndex(transaction, snap.OwnerId);
-                indicesByOwner[snap.OwnerId] = spatialIndex;
+                spaceOwnerId = attParentBlock.OwnerId;
+            }
+
+            if (!indicesByOwner.TryGetValue(spaceOwnerId, out var spatialIndex))
+            {
+                spatialIndex = BuildPseudoTableIndex(transaction, spaceOwnerId);
+                indicesByOwner[spaceOwnerId] = spatialIndex;
             }
 
             if (spatialIndex is null)
@@ -252,9 +330,17 @@ public static class CadTextAccess
                 continue;
             }
 
+            // 以文字包围盒中心点（而非左下锚点）作为空间检索中心，确保左对齐宽格子的右竖墙落入检索半径
+            var centerU = 0.5 * (snap.MinU + snap.MaxU);
+            var centerV = 0.5 * (snap.MinV + snap.MaxV);
+            var cos = Math.Cos(snap.Rotation);
+            var sin = Math.Sin(snap.Rotation);
+            var centerX = (centerU * cos) - (centerV * sin);
+            var centerY = (centerU * sin) + (centerV * cos);
+
             if (spatialIndex.TryDetectCell(
-                    snap.X,
-                    snap.Y,
+                    centerX,
+                    centerY,
                     snap.Rotation,
                     snap.TextHeight,
                     snap.MinU,
@@ -291,6 +377,21 @@ public static class CadTextAccess
                 return null;
             }
 
+            var hiddenLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (btr.Database is not null &&
+                transaction.GetObject(btr.Database.LayerTableId, OpenMode.ForRead, false) is LayerTable lt)
+            {
+                foreach (ObjectId lid in lt)
+                {
+                    if (!lid.IsValid || lid.IsErased) continue;
+                    if (transaction.GetObject(lid, OpenMode.ForRead, false) is LayerTableRecord lrec &&
+                        (lrec.IsOff || lrec.IsFrozen))
+                    {
+                        hiddenLayers.Add(lrec.Name ?? string.Empty);
+                    }
+                }
+            }
+
             var segments = new List<LineSegment2D>(256);
             foreach (ObjectId entId in btr)
             {
@@ -298,24 +399,30 @@ public static class CadTextAccess
                 if (!entId.IsValid || entId.IsErased) continue;
 
                 var obj = transaction.GetObject(entId, OpenMode.ForRead, false);
+                if (obj is Entity entBase && hiddenLayers.Contains(entBase.Layer ?? string.Empty))
+                {
+                    continue;
+                }
+
                 if (obj is Line line && line.Visible)
                 {
                     segments.Add(new LineSegment2D(line.StartPoint.X, line.StartPoint.Y, line.EndPoint.X, line.EndPoint.Y));
                 }
                 else if (obj is Polyline poly && poly.Visible && poly.NumberOfVertices >= 2)
                 {
+                    // 使用 GetPoint3dAt 获取 WCS 真实顶点，避免镜像多段线（Normal=(0,0,-1)）OCS 坐标翻转
                     var count = poly.NumberOfVertices;
                     for (var v = 0; v < count - 1 && segments.Count < maxSegments; v++)
                     {
                         if (Math.Abs(poly.GetBulgeAt(v)) > 0.05) continue;
-                        var p1 = poly.GetPoint2dAt(v);
-                        var p2 = poly.GetPoint2dAt(v + 1);
+                        var p1 = poly.GetPoint3dAt(v);
+                        var p2 = poly.GetPoint3dAt(v + 1);
                         segments.Add(new LineSegment2D(p1.X, p1.Y, p2.X, p2.Y));
                     }
                     if (poly.Closed && count >= 3 && segments.Count < maxSegments && Math.Abs(poly.GetBulgeAt(count - 1)) <= 0.05)
                     {
-                        var pLast = poly.GetPoint2dAt(count - 1);
-                        var pFirst = poly.GetPoint2dAt(0);
+                        var pLast = poly.GetPoint3dAt(count - 1);
+                        var pFirst = poly.GetPoint3dAt(0);
                         segments.Add(new LineSegment2D(pLast.X, pLast.Y, pFirst.X, pFirst.Y));
                     }
                 }
@@ -440,18 +547,21 @@ public static class CadTextAccess
         switch (dbObject)
         {
             case AttributeReference attRef:
-                if (attRef.IsMTextAttribute && attRef.MTextAttribute is not null)
+                if (attRef.IsMTextAttribute)
                 {
-                    var mt = attRef.MTextAttribute;
-                    if (lockHeight)
+                    using var mt = attRef.MTextAttribute;
+                    if (mt is not null)
                     {
-                        mt.TextHeight = TextStyleAdjustCalculator.ResolveFinalHeight(
-                            mt.TextHeight > 0.001 ? mt.TextHeight : snapshot.TextHeight,
-                            layout, explicitHeightOverride, out _);
+                        if (lockHeight)
+                        {
+                            mt.TextHeight = TextStyleAdjustCalculator.ResolveFinalHeight(
+                                mt.TextHeight > 0.001 ? mt.TextHeight : snapshot.TextHeight,
+                                layout, explicitHeightOverride, out _);
+                        }
+                        mt.Contents = content;
+                        attRef.MTextAttribute = mt;
+                        attRef.UpdateMTextAttribute();
                     }
-                    mt.Contents = content;
-                    attRef.MTextAttribute = mt;
-                    attRef.UpdateMTextAttribute();
                 }
                 else
                 {
@@ -463,6 +573,10 @@ public static class CadTextAccess
                     else if (lockHeight)
                     {
                         DesignNoteLayoutService.ApplyUserSingleLineStyle(database, attRef, snapshot, layout, explicitHeightOverride);
+                    }
+                    else
+                    {
+                        DesignNoteLayoutService.AdjustDbTextAlignmentSafe(attRef, database);
                     }
                 }
                 attRef.RecordGraphicsModified(true);
@@ -477,6 +591,10 @@ public static class CadTextAccess
                 else if (lockHeight)
                 {
                     DesignNoteLayoutService.ApplyUserSingleLineStyle(database, text, snapshot, layout, explicitHeightOverride);
+                }
+                else
+                {
+                    DesignNoteLayoutService.AdjustDbTextAlignmentSafe(text, database);
                 }
                 text.RecordGraphicsModified(true);
                 break;
@@ -495,25 +613,31 @@ public static class CadTextAccess
                 break;
 
             case MLeader mleader:
-                if (mleader.ContentType != ContentType.MTextContent || mleader.MText is null)
+                if (mleader.ContentType != ContentType.MTextContent)
                 {
                     throw new InvalidOperationException($"多重引线 {snapshot.Handle} 不包含可写 MText 内容。");
                 }
-                var leaderMText = mleader.MText;
-                if (lockHeight)
+                using (var leaderMText = mleader.MText)
                 {
-                    leaderMText.TextHeight = targetHeight;
-                }
-                leaderMText.Contents = content;
-                if (useAutoFit && leaderMText.Width <= 0 && snapshot.MeasuredWidth > snapshot.TextHeight * 6.0)
-                {
-                    var newWidth = leaderMText.ActualWidth;
-                    if (newWidth > snapshot.MeasuredWidth * 1.35 && RuntimeCompatibility.Contains(content, " ", StringComparison.Ordinal))
+                    if (leaderMText is null)
                     {
-                        leaderMText.Width = snapshot.MeasuredWidth * 1.15;
+                        throw new InvalidOperationException($"多重引线 {snapshot.Handle} 不包含可写 MText 内容。");
                     }
+                    if (lockHeight)
+                    {
+                        leaderMText.TextHeight = targetHeight;
+                    }
+                    leaderMText.Contents = content;
+                    if (useAutoFit && leaderMText.Width <= 0 && snapshot.MeasuredWidth > snapshot.TextHeight * 6.0)
+                    {
+                        var newWidth = leaderMText.ActualWidth;
+                        if (newWidth > snapshot.MeasuredWidth * 1.35 && RuntimeCompatibility.Contains(content, " ", StringComparison.Ordinal))
+                        {
+                            leaderMText.Width = snapshot.MeasuredWidth * 1.15;
+                        }
+                    }
+                    mleader.MText = leaderMText;
                 }
-                mleader.MText = leaderMText;
                 mleader.RecordGraphicsModified(true);
                 break;
 
@@ -700,12 +824,17 @@ public static class CadTextAccess
 
     private static CadTextSnapshot? CreateFromMLeader(ObjectId id, MLeader mleader)
     {
-        if (mleader.ContentType != ContentType.MTextContent || mleader.MText is null)
+        if (mleader.ContentType != ContentType.MTextContent)
         {
             return null;
         }
 
-        var mt = mleader.MText;
+        using var mt = mleader.MText;
+        if (mt is null)
+        {
+            return null;
+        }
+
         var content = mt.Contents ?? string.Empty;
         if (string.IsNullOrWhiteSpace(content))
         {
@@ -744,24 +873,44 @@ public static class CadTextAccess
 
     private static CadTextSnapshot? CreateFromAttribute(ObjectId id, AttributeReference attRef)
     {
-        var isMText = attRef.IsMTextAttribute && attRef.MTextAttribute is not null;
-        var content = isMText
-            ? (attRef.MTextAttribute?.Contents ?? string.Empty)
-            : (attRef.TextString ?? string.Empty);
+        var isMText = false;
+        string content;
+        double layoutWidth = 0;
+        if (attRef.IsMTextAttribute)
+        {
+            using var mt = attRef.MTextAttribute;
+            if (mt is not null)
+            {
+                isMText = true;
+                content = mt.Contents ?? string.Empty;
+                layoutWidth = mt.Width;
+            }
+            else
+            {
+                content = attRef.TextString ?? string.Empty;
+            }
+        }
+        else
+        {
+            content = attRef.TextString ?? string.Empty;
+        }
+
         if (string.IsNullOrWhiteSpace(content))
         {
             return null;
         }
 
         var hasRisk = attRef.HasFields || MTextFormatProtector.HasUnsupportedSyntax(content);
-        var layoutWidth = isMText && attRef.MTextAttribute is not null ? attRef.MTextAttribute.Width : 0;
         var hasBounds = TryMeasureLocalBounds(attRef, attRef.Rotation, out var minU, out var maxU, out var minV, out var maxV, out var measuredW, out var measuredH);
         var isCentered = attRef.HorizontalMode is TextHorizontalMode.TextCenter or TextHorizontalMode.TextMid or TextHorizontalMode.TextFit;
+        var anchorPt = (attRef.HorizontalMode != TextHorizontalMode.TextLeft || attRef.VerticalMode != TextVerticalMode.TextBase)
+            ? attRef.AlignmentPoint
+            : attRef.Position;
 
         return Create(
             id, attRef.OwnerId, "Attribute", content, attRef.Layer, attRef.TextStyleName,
             isMText: isMText, isDimension: false, supportsMultiLine: isMText, hasFormatRisk: hasRisk,
-            attRef.Position.X, attRef.Position.Y, attRef.Position.Z, attRef.Height, attRef.Rotation,
+            anchorPt.X, anchorPt.Y, anchorPt.Z, attRef.Height, attRef.Rotation,
             layoutWidth: layoutWidth, widthFactor: attRef.WidthFactor, originalHeight: attRef.Height,
             measuredWidth: measuredW, measuredHeight: measuredH,
             hasBounds: hasBounds, minU: minU, maxU: maxU, minV: minV, maxV: maxV, isCentered: isCentered);

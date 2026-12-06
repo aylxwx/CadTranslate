@@ -30,12 +30,15 @@ public sealed class DrawingQaWindow : Window
     private readonly TextBox _searchBox = new();
     private readonly DataGrid _untranslatedGrid = new();
     private readonly DataGrid _fontGrid = new();
+    private readonly DataGrid _overlapGrid = new();
     private readonly TabItem _tabUntranslated = new();
     private readonly TabItem _tabFonts = new();
+    private readonly TabItem _tabOverlaps = new();
 
     private QaScanReport? _lastReport;
     private List<UntranslatedRowVm> _untranslatedRows = new();
     private List<FontRiskRowVm> _fontRows = new();
+    private List<OverlapRowVm> _overlapRows = new();
     private bool _closingFromHost;
 
     private DrawingQaWindow(Document document)
@@ -99,25 +102,44 @@ public sealed class DrawingQaWindow : Window
             catch { }
         }
         OpenWindows.Clear();
+
+        if (_docDestroyHooked)
+        {
+            try { AcadApp.DocumentManager.DocumentToBeDestroyed -= OnDocumentToBeDestroyed; } catch { }
+            _docDestroyHooked = false;
+        }
     }
 
     private static void EnsureDocDestroyHook()
     {
         if (_docDestroyHooked) return;
-        _docDestroyHooked = true;
-        AcadApp.DocumentManager.DocumentToBeDestroyed += (_, e) =>
+        try
         {
-            if (e.Document is not null && OpenWindows.TryGetValue(e.Document, out var win))
+            AcadApp.DocumentManager.DocumentToBeDestroyed += OnDocumentToBeDestroyed;
+            _docDestroyHooked = true;
+        }
+        catch { }
+    }
+
+    private static void OnDocumentToBeDestroyed(object sender, DocumentCollectionEventArgs e)
+    {
+        if (e.Document is not null && OpenWindows.TryGetValue(e.Document, out var win))
+        {
+            OpenWindows.Remove(e.Document);
+            try
             {
-                OpenWindows.Remove(e.Document);
-                try
+                win.Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    win._closingFromHost = true;
-                    win.Close();
-                }
-                catch { }
+                    try
+                    {
+                        win._closingFromHost = true;
+                        win.Close();
+                    }
+                    catch { }
+                }));
             }
-        };
+            catch { }
+        }
     }
 
     private UIElement BuildContent()
@@ -140,8 +162,8 @@ public sealed class DrawingQaWindow : Window
         header.Children.Add(rightBtns);
 
         var titleStack = new StackPanel();
-        titleStack.Children.Add(UiTheme.Heading("出图前质检雷达（漏译定位 + SHX 字体防问号）", 19));
-        titleStack.Children.Add(UiTheme.Caption("一键扫描模型空间、全部图纸空间布局、图块定义与原生表格中的漏译残留，并诊断会导致外方打开显示为 ??? 问号的 SHX 字体隐患。"));
+        titleStack.Children.Add(UiTheme.Heading("出图前质检雷达（漏译定位 + SHX 字体防问号 + 文字压盖碰撞）", 19));
+        titleStack.Children.Add(UiTheme.Caption("一键扫描全空间漏译残留、SHX 字体问号乱码风险及译后文字压盖碰撞，支持跨布局缩放定位与一键避让修复。"));
         header.Children.Add(titleStack);
         root.Children.Add(header);
 
@@ -179,8 +201,12 @@ public sealed class DrawingQaWindow : Window
         _tabFonts.Header = "SHX 字体 ??? 乱码检测与修复 (0)";
         _tabFonts.Content = BuildFontsTab();
 
+        _tabOverlaps.Header = "文字压盖与重叠碰撞检测 (0)";
+        _tabOverlaps.Content = BuildOverlapsTab();
+
         tabs.Items.Add(_tabUntranslated);
         tabs.Items.Add(_tabFonts);
+        tabs.Items.Add(_tabOverlaps);
         Grid.SetRow(tabs, 2);
         root.Children.Add(tabs);
 
@@ -238,7 +264,14 @@ public sealed class DrawingQaWindow : Window
         grid.Children.Add(bar);
 
         ConfigureDataGridBase(_untranslatedGrid);
-        _untranslatedGrid.MouseDoubleClick += (_, _) => LocateSelectedRow();
+        _untranslatedGrid.MouseDoubleClick += (_, _) =>
+        {
+            if (_untranslatedGrid.CurrentColumn is DataGridColumn col && !col.IsReadOnly)
+            {
+                return;
+            }
+            LocateSelectedRow();
+        };
 
         _untranslatedGrid.Columns.Add(new DataGridCheckBoxColumn
         {
@@ -288,6 +321,7 @@ public sealed class DrawingQaWindow : Window
             IsReadOnly = false,
             Width = new DataGridLength(1.1, DataGridLengthUnitType.Star)
         });
+        _untranslatedGrid.Columns.Add(CreateLocateButtonColumn("定位", "在 AutoCAD 视口中居中缩放并高亮该漏译图元", OnUntranslatedRowLocateClick, 64));
 
         var tableBorder = new Border
         {
@@ -309,9 +343,15 @@ public sealed class DrawingQaWindow : Window
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
         var bar = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var fontActions = new StackPanel { Orientation = Orientation.Horizontal };
+        var locateFontBtn = UiTheme.Button("定位样例图元", (_, _) => LocateSelectedFontSample(), ButtonKind.Secondary, 108);
+        locateFontBtn.ToolTip = "在图纸中定位并高亮使用该风险文字样式的一处样例文字";
         var fixBtn = UiTheme.Button("一键修复勾选样式防 ??? 乱码", (_, _) => FixCheckedFontStyles(), ButtonKind.Primary, 210);
-        DockPanel.SetDock(fixBtn, Dock.Right);
-        bar.Children.Add(fixBtn);
+        fixBtn.Margin = new Thickness(8, 0, 0, 0);
+        fontActions.Children.Add(locateFontBtn);
+        fontActions.Children.Add(fixBtn);
+        DockPanel.SetDock(fontActions, Dock.Right);
+        bar.Children.Add(fontActions);
         bar.Children.Add(UiTheme.Caption("说明：当单字节 SHX 未配大字体却包含中文，或国产大字体包含俄文时，外方打开图纸会显示为满屏 ??? 问号。下方可直接选择推荐安全字体一键修复。"));
         grid.Children.Add(bar);
 
@@ -364,6 +404,7 @@ public sealed class DrawingQaWindow : Window
             SelectedItemBinding = new Binding(nameof(FontRiskRowVm.TargetTypeFace)) { UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged },
             Width = new DataGridLength(165)
         });
+        _fontGrid.Columns.Add(CreateLocateButtonColumn("定位样例", "在图纸中缩放定位使用该文字样式的样例图元", OnFontRowLocateClick, 78));
 
         var tableBorder = new Border
         {
@@ -372,6 +413,83 @@ public sealed class DrawingQaWindow : Window
             CornerRadius = new CornerRadius(8),
             Background = UiTheme.Surface,
             Child = _fontGrid
+        };
+        Grid.SetRow(tableBorder, 1);
+        grid.Children.Add(tableBorder);
+        return grid;
+    }
+
+    private UIElement BuildOverlapsTab()
+    {
+        var grid = new Grid { Margin = new Thickness(0, 8, 0, 0) };
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        var bar = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal };
+        var locatePairBtn = UiTheme.Button("定位碰撞对", (_, _) => LocateSelectedOverlap(), ButtonKind.Secondary, 100);
+        var fixCheckedBtn = UiTheme.Button("一键缩宽避让勾选条目", (_, _) => AutoFixCheckedOverlaps(), ButtonKind.Primary, 174);
+        fixCheckedBtn.Margin = new Thickness(8, 0, 0, 0);
+        actions.Children.Add(locatePairBtn);
+        actions.Children.Add(fixCheckedBtn);
+        DockPanel.SetDock(actions, Dock.Right);
+        bar.Children.Add(actions);
+        bar.Children.Add(UiTheme.Caption("说明：基于可见文字真实几何包围盒自动识别翻译后变长引发的叠字碰撞；点「定位」可同时高亮一对碰撞文字，点「避让」自动缩窄宽因子或字高。"));
+        grid.Children.Add(bar);
+
+        ConfigureDataGridBase(_overlapGrid);
+        _overlapGrid.MouseDoubleClick += (_, _) => LocateSelectedOverlap();
+        _overlapGrid.Columns.Add(new DataGridCheckBoxColumn
+        {
+            Header = "勾选",
+            Binding = new Binding(nameof(OverlapRowVm.IsSelected)) { UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged },
+            Width = new DataGridLength(52)
+        });
+        _overlapGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "严重度",
+            Binding = new Binding(nameof(OverlapRowVm.Severity)),
+            IsReadOnly = true,
+            Width = new DataGridLength(78)
+        });
+        _overlapGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "重叠率",
+            Binding = new Binding(nameof(OverlapRowVm.OverlapPercent)),
+            IsReadOnly = true,
+            Width = new DataGridLength(64)
+        });
+        _overlapGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "空间 / 图层",
+            Binding = new Binding(nameof(OverlapRowVm.SpaceAndLayer)),
+            IsReadOnly = true,
+            Width = new DataGridLength(145)
+        });
+        _overlapGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "主文字内容（将优先调整）",
+            Binding = new Binding(nameof(OverlapRowVm.PrimaryPreview)),
+            IsReadOnly = true,
+            Width = new DataGridLength(1.1, DataGridLengthUnitType.Star)
+        });
+        _overlapGrid.Columns.Add(new DataGridTextColumn
+        {
+            Header = "被压盖对象内容",
+            Binding = new Binding(nameof(OverlapRowVm.CollidingPreview)),
+            IsReadOnly = true,
+            Width = new DataGridLength(1.0, DataGridLengthUnitType.Star)
+        });
+        _overlapGrid.Columns.Add(CreateLocateButtonColumn("定位", "在 AutoCAD 视口中居中缩放并同时高亮碰撞双方文字", OnOverlapRowLocateClick, 64));
+        _overlapGrid.Columns.Add(CreateActionButtonColumn("避让", "一键缩窄该文字宽度因子或字高以消除叠字碰撞", OnOverlapRowFixClick, 64));
+
+        var tableBorder = new Border
+        {
+            BorderBrush = UiTheme.Border,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Background = UiTheme.Surface,
+            Child = _overlapGrid
         };
         Grid.SetRow(tableBorder, 1);
         grid.Children.Add(tableBorder);
@@ -410,21 +528,24 @@ public sealed class DrawingQaWindow : Window
 
             _untranslatedRows = _lastReport.UntranslatedItems.Select(x => new UntranslatedRowVm(x)).ToList();
             _fontRows = _lastReport.FontIssues.Select(x => new FontRiskRowVm(x)).ToList();
+            _overlapRows = _lastReport.SafeOverlapIssues.Select(x => new OverlapRowVm(x)).ToList();
 
             _tabUntranslated.Header = $"漏译与源语言残留扫描 ({_untranslatedRows.Count})";
             _tabFonts.Header = $"SHX 字体 ??? 乱码检测与修复 ({_fontRows.Count})";
-            _summaryBadge.Text = $"已扫文字 {_lastReport.TotalScannedTextCount} 处  |  疑似漏译 {_untranslatedRows.Count} 处  |  字体风险样式 {_fontRows.Count} 个";
+            _tabOverlaps.Header = $"文字压盖与重叠碰撞检测 ({_overlapRows.Count})";
+            _summaryBadge.Text = $"已扫文字 {_lastReport.TotalScannedTextCount} 处  |  疑似漏译 {_untranslatedRows.Count} 处  |  字体风险 {_fontRows.Count} 个  |  压盖碰撞 {_overlapRows.Count} 组";
 
             RefreshUntranslatedFilter();
             _fontGrid.ItemsSource = _fontRows;
+            _overlapGrid.ItemsSource = _overlapRows;
 
-            if (_untranslatedRows.Count == 0 && _fontRows.Count == 0)
+            if (_untranslatedRows.Count == 0 && _fontRows.Count == 0 && _overlapRows.Count == 0)
             {
-                SetFeedback("恭喜！全图未发现漏译残留，且所有在用文字样式均无 ??? 乱码风险，可放心出图。", isSuccess: true);
+                SetFeedback("恭喜！全图未发现漏译残留、字体乱码风险或文字压盖碰撞，可放心出图。", isSuccess: true);
             }
             else
             {
-                SetFeedback($"扫描完成：发现 {_untranslatedRows.Count} 处疑似漏译与 {_fontRows.Count} 个字体风险样式。", isSuccess: false);
+                SetFeedback($"扫描完成：发现 {_untranslatedRows.Count} 处疑似漏译、{_fontRows.Count} 个字体风险与 {_overlapRows.Count} 组压盖碰撞。", isSuccess: false);
             }
         }
         catch (Exception ex)
@@ -462,6 +583,150 @@ public sealed class DrawingQaWindow : Window
         }
     }
 
+    private static DataGridTemplateColumn CreateLocateButtonColumn(
+        string buttonText,
+        string tooltip,
+        RoutedEventHandler clickHandler,
+        double width)
+    {
+        var template = new DataTemplate();
+        var btnFactory = new FrameworkElementFactory(typeof(Button));
+        btnFactory.SetValue(Button.ContentProperty, buttonText);
+        btnFactory.SetValue(Button.HeightProperty, 24.0);
+        btnFactory.SetValue(Button.MinWidthProperty, width - 16);
+        btnFactory.SetValue(Button.FontSizeProperty, 11.5);
+        btnFactory.SetValue(Button.PaddingProperty, new Thickness(7, 0, 7, 0));
+        btnFactory.SetValue(Button.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        btnFactory.SetValue(Button.VerticalAlignmentProperty, VerticalAlignment.Center);
+        btnFactory.SetValue(Button.BackgroundProperty, UiTheme.Surface);
+        btnFactory.SetValue(Button.ForegroundProperty, UiTheme.TextPrimary);
+        btnFactory.SetValue(Button.BorderBrushProperty, UiTheme.BorderStrong);
+        btnFactory.SetValue(Button.BorderThicknessProperty, new Thickness(1));
+        btnFactory.SetValue(Button.ToolTipProperty, tooltip);
+        btnFactory.AddHandler(Button.ClickEvent, clickHandler);
+        template.VisualTree = btnFactory;
+
+        return new DataGridTemplateColumn
+        {
+            Header = "定位",
+            Width = new DataGridLength(width),
+            IsReadOnly = true,
+            CellTemplate = template
+        };
+    }
+
+    private static DataGridTemplateColumn CreateActionButtonColumn(
+        string buttonText,
+        string tooltip,
+        RoutedEventHandler clickHandler,
+        double width)
+    {
+        var template = new DataTemplate();
+        var btnFactory = new FrameworkElementFactory(typeof(Button));
+        btnFactory.SetValue(Button.ContentProperty, buttonText);
+        btnFactory.SetValue(Button.HeightProperty, 24.0);
+        btnFactory.SetValue(Button.MinWidthProperty, width - 16);
+        btnFactory.SetValue(Button.FontSizeProperty, 11.5);
+        btnFactory.SetValue(Button.PaddingProperty, new Thickness(7, 0, 7, 0));
+        btnFactory.SetValue(Button.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        btnFactory.SetValue(Button.VerticalAlignmentProperty, VerticalAlignment.Center);
+        btnFactory.SetValue(Button.BackgroundProperty, UiTheme.AccentSoft);
+        btnFactory.SetValue(Button.ForegroundProperty, UiTheme.AccentText);
+        btnFactory.SetValue(Button.BorderBrushProperty, UiTheme.Accent);
+        btnFactory.SetValue(Button.BorderThicknessProperty, new Thickness(1));
+        btnFactory.SetValue(Button.ToolTipProperty, tooltip);
+        btnFactory.AddHandler(Button.ClickEvent, clickHandler);
+        template.VisualTree = btnFactory;
+
+        return new DataGridTemplateColumn
+        {
+            Header = "避让",
+            Width = new DataGridLength(width),
+            IsReadOnly = true,
+            CellTemplate = template
+        };
+    }
+
+    private void OnOverlapRowLocateClick(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not OverlapRowVm row) return;
+        _overlapGrid.SelectedItem = row;
+        var ok = DrawingQaService.LocateOverlapFinding(_document, row.Finding, out var msg);
+        SetFeedback(msg, isSuccess: ok);
+    }
+
+    private void OnOverlapRowFixClick(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not OverlapRowVm row) return;
+        _overlapGrid.SelectedItem = row;
+        var ok = DrawingQaService.AutoFixOverlapFinding(_document, row.Finding, AppSettings.Load(), out var msg);
+        if (ok) RunScan();
+        SetFeedback(msg, isSuccess: ok);
+    }
+
+    private void LocateSelectedOverlap()
+    {
+        if (_overlapGrid.SelectedItem is not OverlapRowVm row)
+        {
+            SetFeedback("请先在压盖碰撞列表中选中一行，或点击目标行右侧的「定位」按钮。", isSuccess: false);
+            return;
+        }
+        var ok = DrawingQaService.LocateOverlapFinding(_document, row.Finding, out var msg);
+        SetFeedback(msg, isSuccess: ok);
+    }
+
+    private void AutoFixCheckedOverlaps()
+    {
+        var selected = _overlapRows.Where(r => r.IsSelected).ToList();
+        if (selected.Count == 0)
+        {
+            SetFeedback("请先勾选需要一键缩宽避让的压盖条目。", isSuccess: false);
+            return;
+        }
+
+        var settings = AppSettings.Load();
+        var okCount = 0;
+        var seenHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in selected)
+        {
+            if (!seenHandles.Add(row.Finding.PrimaryHandle)) continue;
+            if (DrawingQaService.AutoFixOverlapFinding(_document, row.Finding, settings, out _))
+            {
+                okCount++;
+            }
+        }
+
+        RunScan();
+        SetFeedback($"已完成 {okCount} 处压盖文字的一键避让调整并重新扫描复核。", isSuccess: okCount > 0);
+    }
+
+    private void OnUntranslatedRowLocateClick(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not UntranslatedRowVm row) return;
+        _untranslatedGrid.SelectedItem = row;
+        var ok = DrawingQaService.LocateUntranslatedItem(_document, row.Item, out var msg);
+        SetFeedback(msg, isSuccess: ok);
+    }
+
+    private void OnFontRowLocateClick(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.DataContext is not FontRiskRowVm row) return;
+        _fontGrid.SelectedItem = row;
+        var ok = DrawingQaService.LocateFontStyleSample(_document, row.Issue, out var msg);
+        SetFeedback(msg, isSuccess: ok);
+    }
+
+    private void LocateSelectedFontSample()
+    {
+        if (_fontGrid.SelectedItem is not FontRiskRowVm row)
+        {
+            SetFeedback("请先在字体风险列表中选中一行，或直接点击目标行右侧的「定位样例」按钮。", isSuccess: false);
+            return;
+        }
+        var ok = DrawingQaService.LocateFontStyleSample(_document, row.Issue, out var msg);
+        SetFeedback(msg, isSuccess: ok);
+    }
+
     private void LocateSelectedRow()
     {
         if (_untranslatedGrid.SelectedItem is not UntranslatedRowVm row)
@@ -485,16 +750,40 @@ public sealed class DrawingQaWindow : Window
 
         var settings = AppSettings.Load();
         var successCount = 0;
+        var failedDrafts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var lastErr = string.Empty;
         foreach (var row in edited)
         {
-            if (DrawingQaService.ApplyManualTextFix(_document, row.Item, row.ManualFixText.Trim(), settings, out _))
+            if (DrawingQaService.ApplyManualTextFix(_document, row.Item, row.ManualFixText.Trim(), settings, out var msg))
             {
                 successCount++;
+            }
+            else
+            {
+                failedDrafts[row.Item.Token] = row.ManualFixText;
+                lastErr = msg;
             }
         }
 
         RunScan();
-        SetFeedback($"已成功写回 {successCount} / {edited.Count} 处手改补译内容，并自动更新记忆库。", isSuccess: successCount > 0);
+
+        // 保留写回失败的草稿文本，防止用户输入丢失
+        if (failedDrafts.Count > 0)
+        {
+            foreach (var row in _untranslatedRows)
+            {
+                if (failedDrafts.TryGetValue(row.Item.Token, out var draft))
+                {
+                    row.ManualFixText = draft;
+                }
+            }
+        }
+
+        SetFeedback(
+            failedDrafts.Count == 0
+                ? $"已成功写回 {successCount} / {edited.Count} 处手改补译内容，并自动更新记忆库。"
+                : $"已写回 {successCount} / {edited.Count} 处（{failedDrafts.Count} 处失败草稿已保留：{lastErr}）。",
+            isSuccess: successCount > 0 && failedDrafts.Count == 0);
     }
 
     private void RetranslateCheckedItems()
@@ -550,7 +839,10 @@ public sealed class DrawingQaWindow : Window
 
         if (textIds.Count > 0)
         {
-            TranslationCoordinator.Run(_document, textIds.ToArray(), TranslationMode.NormalText);
+            Action? chainTables = tableIds.Count > 0
+                ? () => TableTranslationCoordinator.Run(_document, tableIds.ToArray())
+                : null;
+            TranslationCoordinator.Run(_document, textIds.ToArray(), TranslationMode.NormalText, onSessionCompleted: chainTables);
         }
         else if (tableIds.Count > 0)
         {
@@ -559,7 +851,7 @@ public sealed class DrawingQaWindow : Window
 
         SetFeedback(
             textIds.Count > 0 && tableIds.Count > 0
-                ? $"已启动 {textIds.Count} 个文字对象的自动补译（完成后请再次点击补译其余 {tableIds.Count} 张表格），完成后点“重新扫描全图”核验。"
+                ? $"已启动 {textIds.Count} 个文字对象的自动补译，完成后将自动衔接补译其余 {tableIds.Count} 张表格！"
                 : "已启动后台自动补译任务！翻译完成后点击右上角“重新扫描全图”即可核验清零。",
             isSuccess: true);
     }
@@ -706,6 +998,29 @@ public sealed class DrawingQaWindow : Window
         {
             get => _targetTypeFace;
             set { _targetTypeFace = value; Notify(); }
+        }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+        private void Notify([CallerMemberName] string? name = null) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    }
+
+    private sealed class OverlapRowVm : INotifyPropertyChanged
+    {
+        private bool _isSelected = true;
+        public OverlapRowVm(QaOverlapFinding finding) => Finding = finding;
+
+        public QaOverlapFinding Finding { get; }
+        public string Severity => Finding.Severity;
+        public string OverlapPercent => Finding.OverlapPercentText;
+        public string SpaceAndLayer => $"{Finding.SpaceLabel} · {Finding.Layer}";
+        public string PrimaryPreview => $"#{Finding.PrimaryHandle} {Finding.PrimaryPreview}";
+        public string CollidingPreview => $"#{Finding.CollidingHandle} {Finding.CollidingPreview}";
+
+        public bool IsSelected
+        {
+            get => _isSelected;
+            set { _isSelected = value; Notify(); }
         }
 
         public event PropertyChangedEventHandler? PropertyChanged;

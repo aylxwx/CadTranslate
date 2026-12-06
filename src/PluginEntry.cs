@@ -38,6 +38,7 @@ public sealed class PluginEntry : IExtensionApplication
 
     public void Terminate()
     {
+        TranslationPreviewWindow.CloseAll();
         DrawingQaWindow.CloseAll();
         TranslationHistoryWindow.CloseAll();
         TextStyleAdjustWindow.CloseAll();

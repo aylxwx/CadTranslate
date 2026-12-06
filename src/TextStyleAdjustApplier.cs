@@ -47,6 +47,16 @@ public static class TextStyleAdjustApplier
             return false;
         }
 
+        try
+        {
+            if (!ReferenceEquals(Application.DocumentManager.MdiActiveDocument, document))
+            {
+                Application.DocumentManager.MdiActiveDocument = document;
+            }
+            Autodesk.AutoCAD.Internal.Utils.SetFocusToDwgView();
+        }
+        catch { }
+
         var prompt = new PromptEntityOptions("\n请选择图纸上的文字对象以拾取字高（支持单行/多行文字、引线、块属性、标注、表格）：")
         {
             AllowNone = false
@@ -70,9 +80,12 @@ public static class TextStyleAdjustApplier
                 switch (obj)
                 {
                     case AttributeReference attRef:
-                        rawHeight = attRef.IsMTextAttribute && attRef.MTextAttribute is not null && attRef.MTextAttribute.TextHeight > 0.001
-                            ? attRef.MTextAttribute.TextHeight
-                            : attRef.Height;
+                        rawHeight = attRef.Height;
+                        if (attRef.IsMTextAttribute)
+                        {
+                            using var attMt = attRef.MTextAttribute;
+                            if (attMt is not null && attMt.TextHeight > 0.001) rawHeight = attMt.TextHeight;
+                        }
                         kindLabel = "块属性";
                         break;
 
@@ -87,9 +100,12 @@ public static class TextStyleAdjustApplier
                         break;
 
                     case MLeader mleader:
-                        rawHeight = mleader.ContentType == ContentType.MTextContent && mleader.MText is not null && mleader.MText.TextHeight > 0.001
-                            ? mleader.MText.TextHeight
-                            : mleader.TextHeight;
+                        rawHeight = mleader.TextHeight;
+                        if (mleader.ContentType == ContentType.MTextContent)
+                        {
+                            using var mlMt = mleader.MText;
+                            if (mlMt is not null && mlMt.TextHeight > 0.001) rawHeight = mlMt.TextHeight;
+                        }
                         kindLabel = "多重引线";
                         break;
 
@@ -104,10 +120,14 @@ public static class TextStyleAdjustApplier
                             for (var c = 0; c < table.Columns.Count; c++)
                             {
                                 var cell = table.Cells[r, c];
-                                if (!string.IsNullOrWhiteSpace(cell.TextString) && cell.TextHeight.HasValue && cell.TextHeight.Value > 0.001)
+                                if (!string.IsNullOrWhiteSpace(cell.TextString))
                                 {
-                                    rawHeight = cell.TextHeight.Value;
-                                    break;
+                                    var effH = ResolveEffectiveTableCellHeight(tx, table, r, c, 0);
+                                    if (effH > 0.001)
+                                    {
+                                        rawHeight = effH;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -181,6 +201,43 @@ public static class TextStyleAdjustApplier
         return targets;
     }
 
+    /// <summary>
+    /// 逐级解析表格单元格的真实生效字高：cell.TextHeight → cell.Contents[0].TextHeight → TableStyle 样式字高 → fallback。
+    /// 彻底避免 1:100 图纸中继承 TableStyle 的 300mm 表格文字因 cell.TextHeight==null 被误缩小为 2.5mm。
+    /// </summary>
+    internal static double ResolveEffectiveTableCellHeight(Transaction tx, Table table, int row, int col, double fallback)
+    {
+        try
+        {
+            var cell = table.Cells[row, col];
+            if (cell.TextHeight.HasValue && cell.TextHeight.Value > 0.001)
+            {
+                return cell.TextHeight.Value;
+            }
+            if (cell.Contents is not null)
+            {
+                foreach (var content in cell.Contents)
+                {
+                    if (content.TextHeight > 0.001)
+                    {
+                        return content.TextHeight;
+                    }
+                }
+            }
+            if (table.TableStyle.IsValid && tx.GetObject(table.TableStyle, OpenMode.ForRead, false) is TableStyle ts)
+            {
+                var rowType = row == 0 ? RowType.TitleRow : (row == 1 ? RowType.HeaderRow : RowType.DataRow);
+                var tsH = ts.TextHeight(rowType);
+                if (tsH > 0.001) return tsH;
+                var dataH = ts.TextHeight(RowType.DataRow);
+                if (dataH > 0.001) return dataH;
+            }
+        }
+        catch { }
+
+        return fallback > 0.001 ? fallback : 2.5;
+    }
+
     public static List<StyleBaselineTarget> CaptureFromHistory(Document document, bool latestBatchOnly, out string message)
     {
         message = string.Empty;
@@ -200,13 +257,23 @@ public static class TextStyleAdjustApplier
         List<TranslationHistoryEntry> chosen;
         if (latestBatchOnly)
         {
-            var latestTime = active[0].Timestamp;
-            // 同一次翻译可能分批写入，取与最新记录间隔 60 秒内且同命令的连续记录作为“最近一次翻译”
+            // 按相邻记录间隔 <= 60s 连续串联，彻底解决大图纸分批翻译超过 60 秒时早期批次被截断的问题
             var latestCmd = active[0].Command;
-            chosen = active
-                .Where(e => string.Equals(e.Command, latestCmd, StringComparison.OrdinalIgnoreCase) &&
-                            Math.Abs((latestTime - e.Timestamp).TotalSeconds) <= 60.0)
-                .ToList();
+            chosen = new List<TranslationHistoryEntry> { active[0] };
+            var prevTime = active[0].Timestamp;
+            for (var i = 1; i < active.Count; i++)
+            {
+                if (!string.Equals(active[i].Command, latestCmd, StringComparison.OrdinalIgnoreCase)) continue;
+                if (Math.Abs((prevTime - active[i].Timestamp).TotalSeconds) <= 60.0)
+                {
+                    chosen.Add(active[i]);
+                    prevTime = active[i].Timestamp;
+                }
+                else
+                {
+                    break;
+                }
+            }
         }
         else
         {
@@ -238,7 +305,7 @@ public static class TextStyleAdjustApplier
                             entry.TableColumn.Value >= 0 && entry.TableColumn.Value < table.Columns.Count)
                         {
                             var cell = table.Cells[entry.TableRow.Value, entry.TableColumn.Value];
-                            var h = cell.TextHeight ?? (entry.OriginalHeight > 0.001 ? entry.OriginalHeight : 2.5);
+                            var h = ResolveEffectiveTableCellHeight(tx, table, entry.TableRow.Value, entry.TableColumn.Value, entry.OriginalHeight);
                             targets.Add(new StyleBaselineTarget(
                                 oid,
                                 entry.TargetHandle,
@@ -483,18 +550,8 @@ public static class TextStyleAdjustApplier
                 {
                     if (!id.IsValid || id.IsErased) continue;
                     var obj = tx.GetObject(id, OpenMode.ForRead, false);
-                    if (obj is BlockReference blockRef)
-                    {
-                        foreach (ObjectId attId in blockRef.AttributeCollection)
-                        {
-                            if (!attId.IsValid || attId.IsErased) continue;
-                            var key = "E:" + attId.Handle;
-                            if (!seen.Add(key)) continue;
-                            var cap = CaptureSingleEntity(tx, attId);
-                            if (cap is not null) targets.Add(cap);
-                        }
-                    }
-                    else if (obj is Table table)
+                    // Table 继承自 BlockReference，必须先判 Table，避免表格分支成为不可达死代码
+                    if (obj is Table table)
                     {
                         var visitedCells = new HashSet<(int, int)>();
                         for (var r = 0; r < table.Rows.Count; r++)
@@ -516,9 +573,20 @@ public static class TextStyleAdjustApplier
                                 if (string.IsNullOrWhiteSpace(txt)) continue;
                                 var key = $"T:{id.Handle}:{anchorR}:{anchorC}";
                                 if (!seen.Add(key)) continue;
-                                var h = live.TextHeight ?? 2.5;
+                                var h = ResolveEffectiveTableCellHeight(tx, table, anchorR, anchorC, 2.5);
                                 targets.Add(new StyleBaselineTarget(id, id.Handle.ToString(), KindTableCell, anchorR, anchorC, h > 0.001 ? h : 2.5, 1.0, txt, 0));
                             }
+                        }
+                    }
+                    else if (obj is BlockReference blockRef)
+                    {
+                        foreach (ObjectId attId in blockRef.AttributeCollection)
+                        {
+                            if (!attId.IsValid || attId.IsErased) continue;
+                            var key = "E:" + attId.Handle;
+                            if (!seen.Add(key)) continue;
+                            var cap = CaptureSingleEntity(tx, attId);
+                            if (cap is not null) targets.Add(cap);
                         }
                     }
                     else
@@ -546,11 +614,14 @@ public static class TextStyleAdjustApplier
         switch (obj)
         {
             case AttributeReference attRef when !attRef.IsConstant:
-                if (attRef.IsMTextAttribute && attRef.MTextAttribute is not null)
+                if (attRef.IsMTextAttribute)
                 {
-                    var mt = attRef.MTextAttribute;
-                    var h = mt.TextHeight > 0.001 ? mt.TextHeight : attRef.Height;
-                    return new StyleBaselineTarget(id, id.Handle.ToString(), KindEntity, -1, -1, h > 0.001 ? h : 2.5, 1.0, mt.Contents ?? string.Empty, mt.Width);
+                    using var mt = attRef.MTextAttribute;
+                    if (mt is not null)
+                    {
+                        var h = mt.TextHeight > 0.001 ? mt.TextHeight : attRef.Height;
+                        return new StyleBaselineTarget(id, id.Handle.ToString(), KindEntity, -1, -1, h > 0.001 ? h : 2.5, 1.0, mt.Contents ?? string.Empty, mt.Width);
+                    }
                 }
                 return new StyleBaselineTarget(id, id.Handle.ToString(), KindEntity, -1, -1, attRef.Height > 0.001 ? attRef.Height : 2.5, attRef.WidthFactor > 0.05 ? attRef.WidthFactor : 1.0, string.Empty, 0);
 
@@ -560,10 +631,13 @@ public static class TextStyleAdjustApplier
             case MText mtext:
                 return new StyleBaselineTarget(id, id.Handle.ToString(), KindEntity, -1, -1, mtext.TextHeight > 0.001 ? mtext.TextHeight : 2.5, 1.0, mtext.Contents ?? string.Empty, mtext.Width);
 
-            case MLeader mleader when mleader.ContentType == ContentType.MTextContent && mleader.MText is not null:
-                var lmt = mleader.MText;
-                var lh = lmt.TextHeight > 0.001 ? lmt.TextHeight : mleader.TextHeight;
-                return new StyleBaselineTarget(id, id.Handle.ToString(), KindEntity, -1, -1, lh > 0.001 ? lh : 2.5, 1.0, lmt.Contents ?? string.Empty, lmt.Width);
+            case MLeader mleader when mleader.ContentType == ContentType.MTextContent:
+                using (var lmt = mleader.MText)
+                {
+                    if (lmt is null) return null;
+                    var lh = lmt.TextHeight > 0.001 ? lmt.TextHeight : mleader.TextHeight;
+                    return new StyleBaselineTarget(id, id.Handle.ToString(), KindEntity, -1, -1, lh > 0.001 ? lh : 2.5, 1.0, lmt.Contents ?? string.Empty, lmt.Width);
+                }
 
             case Dimension dim:
                 return new StyleBaselineTarget(id, id.Handle.ToString(), KindEntity, -1, -1, dim.Dimtxt > 0.001 ? dim.Dimtxt : 2.5, 1.0, string.Empty, 0);
@@ -580,13 +654,16 @@ public static class TextStyleAdjustApplier
         switch (obj)
         {
             case AttributeReference attRef:
-                if (attRef.IsMTextAttribute && attRef.MTextAttribute is not null)
+                if (attRef.IsMTextAttribute)
                 {
-                    var mt = attRef.MTextAttribute;
-                    mt.TextHeight = newHeight;
-                    if (target.BaseLayoutWidth > 0.01) mt.Width = target.BaseLayoutWidth;
-                    attRef.MTextAttribute = mt;
-                    attRef.UpdateMTextAttribute();
+                    using var mt = attRef.MTextAttribute;
+                    if (mt is not null)
+                    {
+                        mt.TextHeight = newHeight;
+                        if (target.BaseLayoutWidth > 0.01) mt.Width = target.BaseLayoutWidth;
+                        attRef.MTextAttribute = mt;
+                        attRef.UpdateMTextAttribute();
+                    }
                 }
                 else
                 {
@@ -609,13 +686,16 @@ public static class TextStyleAdjustApplier
                 break;
 
             case MLeader mleader:
-                if (mleader.ContentType == ContentType.MTextContent && mleader.MText is not null)
+                if (mleader.ContentType == ContentType.MTextContent)
                 {
-                    var mt = mleader.MText;
-                    mt.TextHeight = newHeight;
-                    if (target.BaseLayoutWidth > 0.01) mt.Width = target.BaseLayoutWidth;
-                    mleader.MText = mt;
-                    mleader.RecordGraphicsModified(true);
+                    using var mt = mleader.MText;
+                    if (mt is not null)
+                    {
+                        mt.TextHeight = newHeight;
+                        if (target.BaseLayoutWidth > 0.01) mt.Width = target.BaseLayoutWidth;
+                        mleader.MText = mt;
+                        mleader.RecordGraphicsModified(true);
+                    }
                 }
                 break;
 
@@ -631,13 +711,16 @@ public static class TextStyleAdjustApplier
         switch (obj)
         {
             case AttributeReference attRef:
-                if (attRef.IsMTextAttribute && attRef.MTextAttribute is not null)
+                if (attRef.IsMTextAttribute)
                 {
-                    var mt = attRef.MTextAttribute;
-                    mt.TextHeight = target.BaseHeight;
-                    if (target.BaseLayoutWidth >= 0) mt.Width = target.BaseLayoutWidth;
-                    attRef.MTextAttribute = mt;
-                    attRef.UpdateMTextAttribute();
+                    using var mt = attRef.MTextAttribute;
+                    if (mt is not null)
+                    {
+                        mt.TextHeight = target.BaseHeight;
+                        if (target.BaseLayoutWidth >= 0) mt.Width = target.BaseLayoutWidth;
+                        attRef.MTextAttribute = mt;
+                        attRef.UpdateMTextAttribute();
+                    }
                 }
                 else
                 {
@@ -660,13 +743,16 @@ public static class TextStyleAdjustApplier
                 break;
 
             case MLeader mleader:
-                if (mleader.ContentType == ContentType.MTextContent && mleader.MText is not null)
+                if (mleader.ContentType == ContentType.MTextContent)
                 {
-                    var mt = mleader.MText;
-                    mt.TextHeight = target.BaseHeight;
-                    if (target.BaseLayoutWidth >= 0) mt.Width = target.BaseLayoutWidth;
-                    mleader.MText = mt;
-                    mleader.RecordGraphicsModified(true);
+                    using var mt = mleader.MText;
+                    if (mt is not null)
+                    {
+                        mt.TextHeight = target.BaseHeight;
+                        if (target.BaseLayoutWidth >= 0) mt.Width = target.BaseLayoutWidth;
+                        mleader.MText = mt;
+                        mleader.RecordGraphicsModified(true);
+                    }
                 }
                 break;
 

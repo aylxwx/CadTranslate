@@ -38,6 +38,7 @@ public static class FullDrawingTranslationService
         var counts = new Dictionary<string, (int TextCount, int TableCount)>(StringComparer.OrdinalIgnoreCase);
 
         using var tx = database.TransactionManager.StartTransaction();
+        var inaccessibleLayers = CollectInaccessibleLayers(tx, database);
         var bt = (BlockTable)tx.GetObject(database.BlockTableId, OpenMode.ForRead);
         var spaces = DrawingQaService.CollectModelAndPaperSpaces(tx, database, bt);
 
@@ -50,7 +51,8 @@ public static class FullDrawingTranslationService
                 if (tx.GetObject(entId, OpenMode.ForRead, false) is not Entity ent) continue;
 
                 var layer = string.IsNullOrWhiteSpace(ent.Layer) ? "0" : ent.Layer.Trim();
-                if (BilingualLayerNaming.IsSourceTextLayer(layer) ||
+                if (inaccessibleLayers.Contains(layer) ||
+                    BilingualLayerNaming.IsSourceTextLayer(layer) ||
                     BilingualLayerNaming.IsTranslatedTextLayer(layer))
                 {
                     continue;
@@ -61,7 +63,12 @@ public static class FullDrawingTranslationService
                     counts.TryGetValue(layer, out var cur);
                     counts[layer] = (cur.TextCount, cur.TableCount + 1);
                 }
-                else if (ent is DBText or MText or MLeader or Dimension or BlockReference)
+                else if (ent is DBText or MText or MLeader or Dimension)
+                {
+                    counts.TryGetValue(layer, out var cur);
+                    counts[layer] = (cur.TextCount + 1, cur.TableCount);
+                }
+                else if (ent is BlockReference br && BlockHasPotentialText(tx, br))
                 {
                     counts.TryGetValue(layer, out var cur);
                     counts[layer] = (cur.TextCount + 1, cur.TableCount);
@@ -97,6 +104,7 @@ public static class FullDrawingTranslationService
         var scannedSpaces = 0;
 
         using var tx = database.TransactionManager.StartTransaction();
+        var inaccessibleLayers = CollectInaccessibleLayers(tx, database);
         var bt = (BlockTable)tx.GetObject(database.BlockTableId, OpenMode.ForRead);
         var modelId = bt[BlockTableRecord.ModelSpace];
         var spaces = DrawingQaService.CollectModelAndPaperSpaces(tx, database, bt);
@@ -116,7 +124,8 @@ public static class FullDrawingTranslationService
                 if (tx.GetObject(entId, OpenMode.ForRead, false) is not Entity ent) continue;
 
                 var layer = string.IsNullOrWhiteSpace(ent.Layer) ? "0" : ent.Layer.Trim();
-                if (BilingualLayerNaming.IsSourceTextLayer(layer) ||
+                if (inaccessibleLayers.Contains(layer) ||
+                    BilingualLayerNaming.IsSourceTextLayer(layer) ||
                     BilingualLayerNaming.IsTranslatedTextLayer(layer))
                 {
                     continue;
@@ -157,5 +166,36 @@ public static class FullDrawingTranslationService
 
         tx.Commit();
         return new FullDrawingCollectionResult(textIds, tableIds, scannedSpaces);
+    }
+
+    private static HashSet<string> CollectInaccessibleLayers(Transaction tx, Database database)
+    {
+        var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (tx.GetObject(database.LayerTableId, OpenMode.ForRead, false) is not LayerTable lt) return blocked;
+        foreach (ObjectId lid in lt)
+        {
+            if (!lid.IsValid || lid.IsErased) continue;
+            if (tx.GetObject(lid, OpenMode.ForRead, false) is LayerTableRecord rec &&
+                (rec.IsLocked || rec.IsFrozen || rec.IsOff))
+            {
+                blocked.Add(rec.Name ?? string.Empty);
+            }
+        }
+        return blocked;
+    }
+
+    private static bool BlockHasPotentialText(Transaction tx, BlockReference br)
+    {
+        if (br.AttributeCollection is not null && br.AttributeCollection.Count > 0) return true;
+        if (!br.BlockTableRecord.IsValid || br.BlockTableRecord.IsErased) return false;
+        if (tx.GetObject(br.BlockTableRecord, OpenMode.ForRead, false) is not BlockTableRecord btr) return false;
+        if (!CadTextAccess.IsSafePenetrableBlock(btr)) return false;
+        foreach (ObjectId cid in btr)
+        {
+            if (!cid.IsValid || cid.IsErased) continue;
+            var obj = tx.GetObject(cid, OpenMode.ForRead, false);
+            if (obj is DBText or MText or MLeader) return true;
+        }
+        return false;
     }
 }

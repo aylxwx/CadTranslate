@@ -8,9 +8,9 @@ namespace CadTranslate.Installer;
 
 internal static class InstallEngine
 {
-    public const string AppVersion = "1.0.0";
+    public const string AppVersion = "1.1.0";
     public const string ProductName = "同圆CAD翻译助手";
-    public const string DisplayName = "同圆CAD翻译助手 V1.0.0 (AutoCAD 2018-2026)";
+    public const string DisplayName = "同圆CAD翻译助手 V1.1.0 (AutoCAD 2018-2026)";
     public const string Publisher = "同圆设计";
     public const string UninstallKeyName = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TongYuanCadTranslate";
     public const string ResourceName = "CadTranslate.bundle.zip";
@@ -41,14 +41,16 @@ internal static class InstallEngine
 
     public static int CountRunningAutoCadProcesses()
     {
-        try
+        var count = 0;
+        foreach (var procName in new[] { "acad", "accoreconsole" })
         {
-            return Process.GetProcessesByName("acad").Length;
+            try
+            {
+                count += Process.GetProcessesByName(procName).Length;
+            }
+            catch { }
         }
-        catch
-        {
-            return 0;
-        }
+        return count;
     }
 
     public static bool HasEmbeddedPayload()
@@ -116,8 +118,9 @@ internal static class InstallEngine
             {
                 reportProgress(55, "正在备份旧版本以便异常回滚...");
                 CopyDirectory(BundleRoot, backupDir);
-                DeleteDirectorySafe(BundleRoot);
+                // 备份完成后即标记可回滚，确保即便在 DeleteDirectorySafe 阶段部分失败也能安全还原旧版
                 movedOldToBackup = true;
+                DeleteDirectorySafe(BundleRoot);
             }
 
             reportProgress(75, $"正在部署{ProductName} V{AppVersion}...");
@@ -151,6 +154,11 @@ internal static class InstallEngine
                     // Best-effort rollback.
                 }
             }
+            else if (!hadExisting && Directory.Exists(BundleRoot))
+            {
+                // 全新安装中途失败时清理半成品目录，避免残留损坏包
+                try { DeleteDirectorySafe(BundleRoot); } catch { }
+            }
             throw;
         }
         finally
@@ -179,8 +187,9 @@ internal static class InstallEngine
 
         reportProgress(55, "正在移除 CadTranslate.bundle 插件文件...");
         var currentExe = Assembly.GetExecutingAssembly().Location;
+        var bundlePrefix = BundleRoot.TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
         var runningFromBundle = !string.IsNullOrWhiteSpace(currentExe) &&
-                                currentExe.StartsWith(BundleRoot, StringComparison.OrdinalIgnoreCase);
+                                currentExe.StartsWith(bundlePrefix, StringComparison.OrdinalIgnoreCase);
 
         if (Directory.Exists(BundleRoot))
         {
@@ -210,7 +219,7 @@ internal static class InstallEngine
     {
         try
         {
-            var args = $"/c ping 127.0.0.1 -n 3 > nul & rmdir /s /q \"{BundleRoot}\"";
+            var args = $"/c for /l %i in (1,1,10) do (if exist \"{BundleRoot}\" (rmdir /s /q \"{BundleRoot}\" 2>nul & ping 127.0.0.1 -n 2 > nul))";
             Process.Start(new ProcessStartInfo
             {
                 FileName = "cmd.exe",
@@ -234,7 +243,8 @@ internal static class InstallEngine
             Path.Combine("Contents", "Windows", "2025", "CadTranslate.dll"),
             Path.Combine("Contents", "Windows", "2025", "glossary.default.json"),
             Path.Combine("Contents", "Windows", "Legacy", "CadTranslate.dll"),
-            Path.Combine("Contents", "Windows", "Legacy", "glossary.default.json")
+            Path.Combine("Contents", "Windows", "Legacy", "glossary.default.json"),
+            Path.Combine("Contents", "Windows", "Legacy", "System.Text.Json.dll")
         };
 
         foreach (var rel in required)

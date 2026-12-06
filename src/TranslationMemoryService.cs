@@ -43,6 +43,7 @@ public sealed class TranslationMemoryService
     private (DateTime LastWriteUtc, long Length) _cachedStamp;
     private Dictionary<string, TranslationMemoryEntry>? _lookup;
     private List<TranslationMemoryEntry>? _entries;
+    private bool _loadFailed;
 
     public TranslationMemoryService(string filePath, int maxEntries = 20000)
     {
@@ -340,17 +341,18 @@ public sealed class TranslationMemoryService
     private void EnsureLoadedNoLock()
     {
         var stamp = GetFileStamp(_filePath);
-        if (_entries is not null && _lookup is not null && stamp == _cachedStamp)
+        if (_entries is not null && _lookup is not null && !_loadFailed && stamp == _cachedStamp)
         {
             return;
         }
 
+        _loadFailed = false;
         _entries = new List<TranslationMemoryEntry>();
         if (File.Exists(_filePath))
         {
             try
             {
-                var json = File.ReadAllText(_filePath, Encoding.UTF8);
+                var json = AtomicFileStore.ReadAllTextWithRetry(_filePath);
                 var doc = JsonSerializer.Deserialize<TranslationMemoryDocument>(json, AppSettings.JsonOptions);
                 if (doc?.Entries is not null)
                 {
@@ -359,8 +361,31 @@ public sealed class TranslationMemoryService
                         .ToList();
                 }
             }
+            catch (IOException)
+            {
+                // 瞬态文件锁/读取失败绝不覆盖磁盘上已有记忆库，标记 _loadFailed 阻止后续 SaveNoLock 清空数据
+                _loadFailed = true;
+                _entries = new List<TranslationMemoryEntry>();
+                RebuildLookupNoLock();
+                return;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                _loadFailed = true;
+                _entries = new List<TranslationMemoryEntry>();
+                RebuildLookupNoLock();
+                return;
+            }
             catch
             {
+                // JSON 真正损坏时先备份再重新初始化
+                try
+                {
+                    var backupDir = Path.Combine(AppSettings.AppDirectory, "backups");
+                    Directory.CreateDirectory(backupDir);
+                    File.Copy(_filePath, Path.Combine(backupDir, $"tm.corrupt-{DateTime.Now:yyyyMMdd-HHmmss}.json"), true);
+                }
+                catch { }
                 _entries = new List<TranslationMemoryEntry>();
             }
         }
@@ -375,7 +400,9 @@ public sealed class TranslationMemoryService
         foreach (var entry in _entries!)
         {
             var key = BuildLookupKey(entry.SourceText, entry.SourceLanguage, entry.TargetLanguage, entry.DrawingStandard);
-            if (!_lookup.TryGetValue(key, out var prev) || (!prev.IsVerified && entry.IsVerified) || entry.UpdatedAt > prev.UpdatedAt)
+            if (!_lookup.TryGetValue(key, out var prev) ||
+                (!prev.IsVerified && entry.IsVerified) ||
+                (prev.IsVerified == entry.IsVerified && entry.UpdatedAt > prev.UpdatedAt))
             {
                 _lookup[key] = entry;
             }
@@ -400,14 +427,13 @@ public sealed class TranslationMemoryService
 
     private void SaveNoLock()
     {
+        if (_loadFailed)
+        {
+            return;
+        }
+
         try
         {
-            var dir = Path.GetDirectoryName(_filePath);
-            if (!string.IsNullOrWhiteSpace(dir))
-            {
-                Directory.CreateDirectory(dir!);
-            }
-
             var doc = new TranslationMemoryDocument
             {
                 SchemaVersion = 1,
@@ -415,18 +441,7 @@ public sealed class TranslationMemoryService
                 Entries = _entries!
             };
 
-            var temp = _filePath + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(doc, AppSettings.JsonOptions), Encoding.UTF8);
-            if (File.Exists(_filePath))
-            {
-                File.Copy(temp, _filePath, overwrite: true);
-                File.Delete(temp);
-            }
-            else
-            {
-                File.Move(temp, _filePath);
-            }
-
+            AtomicFileStore.WriteAllTextAtomic(_filePath, JsonSerializer.Serialize(doc, AppSettings.JsonOptions), new UTF8Encoding(false));
             _cachedStamp = GetFileStamp(_filePath);
         }
         catch

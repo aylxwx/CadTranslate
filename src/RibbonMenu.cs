@@ -13,14 +13,22 @@ public static class RibbonMenu
     private static RibbonSplitButton? _languageSplitButton;
     private static RibbonSplitButton? _standardSplitButton;
     private static RibbonButton? _usUppercaseMenuItem;
+    private static RibbonButton? _nonAiToggleMenuItem;
     private static RibbonButton? _heightAdjustButton;
     private static readonly List<(string Source, string Target, RibbonButton Item)> LanguageMenuItems = new();
     private static readonly List<(string Mode, RibbonButton Item)> OutputModeMenuItems = new();
     private static readonly List<(string Standard, RibbonButton Item)> StandardMenuItems = new();
+    private static bool _initialized;
     private static bool _idleEnsureHooked;
 
     public static void Initialize()
     {
+        if (_initialized)
+        {
+            TryEnsureTab();
+            return;
+        }
+        _initialized = true;
         ComponentManager.ItemInitialized += OnComponentInitialized;
         AcadApp.SystemVariableChanged += OnSystemVariableChanged;
         if (!TryEnsureTab())
@@ -31,12 +39,27 @@ public static class RibbonMenu
 
     public static void Terminate()
     {
-        ComponentManager.ItemInitialized -= OnComponentInitialized;
-        AcadApp.SystemVariableChanged -= OnSystemVariableChanged;
+        if (_initialized)
+        {
+            try { ComponentManager.ItemInitialized -= OnComponentInitialized; } catch { }
+            try { AcadApp.SystemVariableChanged -= OnSystemVariableChanged; } catch { }
+            _initialized = false;
+        }
         DisarmIdleEnsure();
+        try
+        {
+            var ribbon = ComponentManager.Ribbon;
+            var existing = ribbon?.FindTab(TabId);
+            if (existing is not null)
+            {
+                ribbon!.Tabs.Remove(existing);
+            }
+        }
+        catch { }
         _languageSplitButton = null;
         _standardSplitButton = null;
         _usUppercaseMenuItem = null;
+        _nonAiToggleMenuItem = null;
         _heightAdjustButton = null;
         LanguageMenuItems.Clear();
         OutputModeMenuItems.Clear();
@@ -56,15 +79,26 @@ public static class RibbonMenu
             var fullLabel = LanguagePairs.FormatFull(src, dst);
             var outputLabel = TranslationOutputModes.GetDisplayName(outputMode);
 
+            var isNonAi = ProviderTypes.IsLocalOffline(current.Provider.Type);
             var icon = RibbonIconFactory.CreateLanguageBadge(src, dst);
-            _languageSplitButton.Text = shortLabel;
+            _languageSplitButton.Text = isNonAi ? $"{shortLabel}(非AI)" : shortLabel;
             _languageSplitButton.LargeImage = icon;
             _languageSplitButton.Image = icon;
+            var engineNote = isNonAi
+                ? "当前引擎：非AI翻译 [灰度]（纯词库与独立英文词库，支持中英互译，不支持长句）。"
+                : $"当前引擎：AI 大模型（{current.Provider.Model}）。";
             _languageSplitButton.ToolTip = new RibbonToolTip
             {
                 Title = $"翻译语言：{fullLabel}",
-                Content = $"当前输出模式：{outputLabel}。点击展开菜单一键切换中/英/俄翻译方向与输出模式，或选择“打开语言切换面板...”（命令 CADTRANSLATELANG）。"
+                Content = $"当前输出模式：{outputLabel}。{engineNote}点击展开菜单一键切换翻译方向与输出模式（命令 CADTRANSLATELANG）。"
             };
+
+            if (_nonAiToggleMenuItem is not null)
+            {
+                _nonAiToggleMenuItem.Text = isNonAi
+                    ? "✓ 启用非AI翻译 [灰度]（支持中英互译，不支持长句）"
+                    : "    启用非AI翻译 [灰度]（支持中英互译，不支持长句）";
+            }
 
             foreach (var (s, t, item) in LanguageMenuItems)
             {
@@ -535,6 +569,21 @@ public static class RibbonMenu
         };
         dictSplit.Items.Add(CreateStandardMenuItem("专业词库管理... (CADTRANSLATEGLOSSARY)", "CADTRANSLATEGLOSSARY", "glossary"));
         dictSplit.Items.Add(CreateStandardMenuItem("项目翻译记忆库管理... (CADTRANSLATETM)", "CADTRANSLATETM", "tm"));
+        dictSplit.Items.Add(new RibbonSeparator());
+        _nonAiToggleMenuItem = new RibbonButton
+        {
+            Text = "    启用非AI翻译 [灰度]（支持中英互译，不支持长句）",
+            ShowText = true,
+            ShowImage = false,
+            Size = RibbonItemSize.Standard,
+            ToolTip = new RibbonToolTip
+            {
+                Title = "非AI翻译 [灰度]（支持中英互译，原专业词库优先）",
+                Content = "无需 API Key，叠加原专业词库与独立综合英文词库（零污染原专业词库）；支持中英互译短语/标注/表格，不支持复杂长句翻译。"
+            },
+            CommandHandler = new ToggleNonAiModeHandler()
+        };
+        dictSplit.Items.Add(_nonAiToggleMenuItem);
         source.Items.Add(dictSplit);
         return new RibbonPanel { Source = source };
     }
@@ -665,6 +714,35 @@ public static class RibbonMenu
             {
                 AcadApp.DocumentManager.MdiActiveDocument?.Editor
                     .WriteMessage($"\n{AppVersionInfo.ProductName}：美标英文全大写（ALL CAPS）已{(next ? "开启" : "关闭")}。\n");
+            }
+            catch { }
+        }
+    }
+
+    private sealed class ToggleNonAiModeHandler : ICommand
+    {
+        public event EventHandler? CanExecuteChanged { add { } remove { } }
+        public bool CanExecute(object? parameter) => true;
+
+        public void Execute(object? parameter)
+        {
+            var current = AppSettings.Load();
+            var restoreAiType = !string.IsNullOrWhiteSpace(current.Provider.LastAiProviderType) &&
+                                !ProviderTypes.IsLocalOffline(current.Provider.LastAiProviderType)
+                ? current.Provider.LastAiProviderType
+                : ProviderTypes.OpenAiCompatible;
+            var nextType = ProviderTypes.IsLocalOffline(current.Provider.Type)
+                ? restoreAiType
+                : ProviderTypes.LocalOffline;
+            var updated = AppSettings.WithProviderType(current, nextType);
+            AppSettings.Save(updated);
+            RefreshLanguageIndicator(updated);
+            try
+            {
+                var msg = ProviderTypes.IsLocalOffline(nextType)
+                    ? "已切换为「非AI翻译 [灰度]」模式（支持中英互译，不支持长句翻译）。"
+                    : $"已切回 AI 在线翻译模式（{nextType}）。";
+                AcadApp.DocumentManager.MdiActiveDocument?.Editor.WriteMessage($"\n{AppVersionInfo.ProductName}：{msg}\n");
             }
             catch { }
         }

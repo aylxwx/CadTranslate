@@ -28,7 +28,10 @@ public static class BilingualLayerService
             {
                 existingRec.UpgradeOpen();
                 existingRec.IsOff = false;
-                if (!existingRec.IsFrozen) { /* keep unlocked active */ }
+                if (existingRec.IsFrozen && existingId != database.Clayer)
+                {
+                    try { existingRec.IsFrozen = false; } catch { }
+                }
             }
             return targetLayerName;
         }
@@ -98,12 +101,29 @@ public static class BilingualLayerService
         }
 
         originalLayerName = srcEntity.Layer ?? snapshot.Layer;
+        if (BilingualLayerNaming.IsSourceTextLayer(originalLayerName) ||
+            BilingualLayerNaming.IsTranslatedTextLayer(originalLayerName))
+        {
+            error = $"对象已位于双语专层 [{originalLayerName}]，已跳过以防重复克隆或污染原文层。";
+            return false;
+        }
+
         var (srcTextLayer, dstTextLayer) = BilingualLayerNaming.BuildLayerPair(originalLayerName, targetLanguage);
         EnsureDerivedLayer(transaction, database, originalLayerName, srcTextLayer, overrideColorIndex: 0);
         EnsureDerivedLayer(transaction, database, originalLayerName, dstTextLayer, layout.BilingualTranslatedLayerColorIndex);
+
+        // 若目标译文专层已被用户手动锁定，提前明确报错，避免写入阶段半途失败
+        var ltCheck = (LayerTable)transaction.GetObject(database.LayerTableId, OpenMode.ForRead);
+        if (ltCheck.Has(dstTextLayer) &&
+            transaction.GetObject(ltCheck[dstTextLayer], OpenMode.ForRead, false) is LayerTableRecord dstRec &&
+            dstRec.IsLocked)
+        {
+            error = $"译文专层 [{dstTextLayer}] 已锁定，请先解锁后再翻译。";
+            return false;
+        }
         translatedLayerName = dstTextLayer;
 
-        // 块属性特殊处理：不能将父图块移层，保持原属性不动，在当前图纸模型/布局空间同位创建独立译文文字
+        // 块属性特殊处理：AttributeReference 拥有独立 Layer（改属性图层不会移动父图块），将原属性移入 *_SRC，同时在所属空间同位创建独立译文文字
         if (srcEntity is AttributeReference attRef)
         {
             ObjectId hostSpaceId = database.CurrentSpaceId;
@@ -120,10 +140,18 @@ public static class BilingualLayerService
                 return false;
             }
 
+            attRef.Layer = srcTextLayer;
+            attRef.RecordGraphicsModified(true);
+
             var standalone = CreateStandaloneTextFromAttribute(database, attRef, dstTextLayer);
+            if (layout.BilingualTranslatedLayerColorIndex >= 1 && layout.BilingualTranslatedLayerColorIndex <= 255)
+            {
+                try { standalone.ColorIndex = 256; } catch { }
+            }
             if (layout.OffsetTranslatedLayerVertically)
             {
-                OffsetAlongReadingDownward(standalone, attRef.Rotation, attRef.Height * 1.15);
+                var offsetDist = Math.Max(snapshot.MeasuredHeight, attRef.Height) + Math.Max(0.3, attRef.Height * 0.35);
+                OffsetAlongReadingDownward(standalone, attRef.Rotation, offsetDist);
             }
             hostSpace.AppendEntity(standalone);
             transaction.AddNewlyCreatedDBObject(standalone, true);
@@ -131,7 +159,15 @@ public static class BilingualLayerService
             var cloneSnap = CadTextAccess.Read(transaction, standalone.ObjectId);
             if (cloneSnap is not null)
             {
-                CadTextAccess.Write(transaction, database, cloneSnap, translatedContent, layout, explicitHeightOverride);
+                var enrichedAttrClone = cloneSnap with
+                {
+                    MeasuredWidth = snapshot.MeasuredWidth,
+                    MeasuredHeight = snapshot.MeasuredHeight,
+                    CellInnerWidth = snapshot.CellInnerWidth,
+                    CellInnerHeight = snapshot.CellInnerHeight,
+                    CellKey = snapshot.CellKey
+                };
+                CadTextAccess.Write(transaction, database, enrichedAttrClone, translatedContent, layout, explicitHeightOverride);
                 actualWrittenText = CadTextAccess.Read(transaction, standalone.ObjectId)?.SourceContent ?? translatedContent;
             }
 
@@ -154,13 +190,29 @@ public static class BilingualLayerService
         // 2. 克隆副本放入 <BaseLayer>_<LANG> 并写入译文
         var cloned = (Entity)srcEntity.Clone();
         cloned.Layer = dstTextLayer;
-        if (layout.BilingualTranslatedLayerColorIndex >= 1 && layout.BilingualTranslatedLayerColorIndex <= 255)
+        if (layout.BilingualTranslatedLayerColorIndex >= 1 && layout.BilingualTranslatedLayerColorIndex <= 255 &&
+            cloned.ColorIndex != 0) // 保留 ByBlock(0) 实体在图块内的颜色继承
         {
             try { cloned.ColorIndex = 256; /* ByLayer 跟随译文专层颜色 */ } catch { }
         }
         if (layout.OffsetTranslatedLayerVertically)
         {
-            OffsetAlongReadingDownward(cloned, snapshot.Rotation, Math.Max(0.5, snapshot.TextHeight * 1.15));
+            var offsetDist = Math.Max(0.5, Math.Max(snapshot.MeasuredHeight, snapshot.TextHeight) + snapshot.TextHeight * 0.35);
+            if (cloned is Dimension clonedDim)
+            {
+                // 标注不平移本体（防止引线与箭头脱离被测几何体），仅沿阅读下方微移标注文字位置
+                try
+                {
+                    var dx = Math.Sin(snapshot.Rotation) * offsetDist;
+                    var dy = -Math.Cos(snapshot.Rotation) * offsetDist;
+                    clonedDim.TextPosition = new Point3d(clonedDim.TextPosition.X + dx, clonedDim.TextPosition.Y + dy, clonedDim.TextPosition.Z);
+                }
+                catch { }
+            }
+            else
+            {
+                OffsetAlongReadingDownward(cloned, snapshot.Rotation, offsetDist);
+            }
         }
 
         ownerSpace.AppendEntity(cloned);
@@ -186,9 +238,9 @@ public static class BilingualLayerService
         return true;
     }
 
-    public static string SwitchLayerVisibility(Document document, string viewMode)
+    public static string SwitchLayerVisibility(Document document, string viewMode, bool allowActiveCommand = false)
     {
-        if (!TranslationSessionRegistry.IsDocumentReadyForWrite(document))
+        if (!TranslationSessionRegistry.IsDocumentReadyForWrite(document, allowActiveCommand))
         {
             return "当前图纸正在执行其他命令，请先按 ESC 结束命令后再切换双语图层显示。";
         }
@@ -214,20 +266,24 @@ public static class BilingualLayerService
                     if (BilingualLayerNaming.IsSourceTextLayer(rec.Name))
                     {
                         var targetOff = !showSource && layerId != currentLayerId;
-                        if (rec.IsOff != targetOff)
+                        var needThaw = showSource && rec.IsFrozen && layerId != currentLayerId;
+                        if (rec.IsOff != targetOff || needThaw)
                         {
                             rec.UpgradeOpen();
                             rec.IsOff = targetOff;
+                            if (needThaw) { try { rec.IsFrozen = false; } catch { } }
                         }
                         srcToggled++;
                     }
                     else if (BilingualLayerNaming.IsTranslatedTextLayer(rec.Name))
                     {
                         var targetOff = !showTranslated && layerId != currentLayerId;
-                        if (rec.IsOff != targetOff)
+                        var needThaw = showTranslated && rec.IsFrozen && layerId != currentLayerId;
+                        if (rec.IsOff != targetOff || needThaw)
                         {
                             rec.UpgradeOpen();
                             rec.IsOff = targetOff;
+                            if (needThaw) { try { rec.IsFrozen = false; } catch { } }
                         }
                         dstToggled++;
                     }
@@ -259,20 +315,23 @@ public static class BilingualLayerService
 
     private static Entity CreateStandaloneTextFromAttribute(Database database, AttributeReference attRef, string layerName)
     {
-        if (attRef.IsMTextAttribute && attRef.MTextAttribute is not null)
+        if (attRef.IsMTextAttribute)
         {
-            var srcMt = attRef.MTextAttribute;
-            var mt = new MText();
-            mt.SetDatabaseDefaults(database);
-            mt.Layer = layerName;
-            mt.TextStyleId = srcMt.TextStyleId;
-            mt.Location = srcMt.Location;
-            mt.Rotation = srcMt.Rotation;
-            mt.TextHeight = srcMt.TextHeight > 0.001 ? srcMt.TextHeight : attRef.Height;
-            mt.Width = srcMt.Width;
-            mt.Attachment = srcMt.Attachment;
-            mt.Contents = srcMt.Contents ?? string.Empty;
-            return mt;
+            using var srcMt = attRef.MTextAttribute;
+            if (srcMt is not null)
+            {
+                var mt = new MText();
+                mt.SetDatabaseDefaults(database);
+                mt.Layer = layerName;
+                mt.TextStyleId = srcMt.TextStyleId;
+                mt.Location = srcMt.Location;
+                mt.Rotation = srcMt.Rotation;
+                mt.TextHeight = srcMt.TextHeight > 0.001 ? srcMt.TextHeight : attRef.Height;
+                mt.Width = srcMt.Width;
+                mt.Attachment = srcMt.Attachment;
+                mt.Contents = srcMt.Contents ?? string.Empty;
+                return mt;
+            }
         }
 
         var dt = new DBText();

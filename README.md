@@ -1,4 +1,4 @@
-# 同圆CAD翻译助手（CadTranslate V1.0.0）
+# 同圆CAD翻译助手（CadTranslate V1.1.0）
 
 面向建筑工程设计行业的 AutoCAD 智能翻译插件，支持 **AutoCAD 2018–2024（.NET Framework 4.6.2+）** 与 **AutoCAD 2025–2026（.NET 8）**。
 

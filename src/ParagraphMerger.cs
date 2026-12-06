@@ -40,8 +40,10 @@ public static class ParagraphMerger
             return null;
         }
 
+        var firstInfo = selector(clusterItems[0]);
+        var referenceRotation = firstInfo.Rotation;
         var nodes = clusterItems
-            .Select(item => ProjectNode(item, selector(item)))
+            .Select(item => ProjectNode(item, selector(item), referenceRotation))
             .ToList();
 
         // 仅对纯文字实体（DBText / MText）做 MText 合并；多重引线、块属性、标注附注保留独立实体。
@@ -53,9 +55,10 @@ public static class ParagraphMerger
 
         var allDbText = nodes.All(n => n.Info.ObjectType == "DBText");
         var bodyHeight = ComputeMedianPositive(nodes.Select(n => n.Info.TextHeight));
-        if (bodyHeight < 0.1) bodyHeight = Math.Max(0.1, nodes.Average(n => Math.Max(0.1, n.Info.TextHeight)));
+        if (bodyHeight < 0.001) bodyHeight = Math.Max(0.001, nodes.Average(n => Math.Max(0.001, n.Info.TextHeight)));
 
-        var rowTolerance = Math.Max(1.0, bodyHeight * 0.65);
+        // 取消硬编码 1.0mm 下限，兼容米制图纸（h=0.25m）
+        var rowTolerance = Math.Max(1e-4, bodyHeight * 0.65);
         var rows = GroupIntoVisualRows(nodes, rowTolerance);
 
         // 防御：同一视觉行内出现大于 4 倍字高的空白，说明是并排的两组无关文字（如双栏），不做整段合并
@@ -273,6 +276,39 @@ public static class ParagraphMerger
         return (u, u + estimatedWidth, minVFallback, maxVFallback);
     }
 
+    /// <summary>
+    /// 将实体包围盒精确投影到指定的统一参考旋转角（referenceRotation）坐标系中：
+    /// 先以实体自身角度反旋回精确 WCS，再按统一 referenceRotation 投影，彻底消除大坐标（如测绘/总图）绕原点旋转漂移。
+    /// </summary>
+    public static (double MinU, double MaxU, double MinV, double MaxV) GetLocalBoundsInFrame(
+        TextSpatialInfo info,
+        double referenceRotation)
+    {
+        var (minU, maxU, minV, maxV) = GetLocalBounds(info);
+        var delta = info.Rotation - referenceRotation;
+        if (Math.Abs(delta) < 1e-9)
+        {
+            return (minU, maxU, minV, maxV);
+        }
+
+        var cos = Math.Cos(delta);
+        var sin = Math.Sin(delta);
+        var u1 = minU * cos - minV * sin;
+        var v1 = minU * sin + minV * cos;
+        var u2 = maxU * cos - minV * sin;
+        var v2 = maxU * sin + minV * cos;
+        var u3 = minU * cos - maxV * sin;
+        var v3 = minU * sin + maxV * cos;
+        var u4 = maxU * cos - maxV * sin;
+        var v4 = maxU * sin + maxV * cos;
+
+        return (
+            Math.Min(Math.Min(u1, u2), Math.Min(u3, u4)),
+            Math.Max(Math.Max(u1, u2), Math.Max(u3, u4)),
+            Math.Min(Math.Min(v1, v2), Math.Min(v3, v4)),
+            Math.Max(Math.Max(v1, v2), Math.Max(v3, v4)));
+    }
+
     private static MergedParagraphBlock<T> BuildMergedBlockCore<T>(
         List<Projected<T>> allNodes,
         List<VisualRow<T>> rows,
@@ -345,13 +381,13 @@ public static class ParagraphMerger
             prevPlain = currPlain;
         }
 
-        // 若单段本身是带有 \P 的原有 MText，也拆开成独立逻辑段，避免模型背负大量 \P 占位符
+        // 若单段本身是带有 \P 的原有 MText，仅在花括号深度 0 处切分，避免把 {\C1;第一行\P第二行} 切成非法未闭合分组
         var flattenedParagraphs = new List<string>();
         var flattenedRelHeights = new List<double>();
         for (var i = 0; i < mergedParagraphs.Count; i++)
         {
             var relH = paragraphRelativeHeights[i];
-            var parts = mergedParagraphs[i].Split(new[] { @"\P" }, StringSplitOptions.None);
+            var parts = SplitTopLevelParagraphBreaks(mergedParagraphs[i]);
             foreach (var part in parts)
             {
                 if (!string.IsNullOrWhiteSpace(part))
@@ -545,10 +581,45 @@ public static class ParagraphMerger
         return result;
     }
 
-    private static Projected<T> ProjectNode<T>(T item, TextSpatialInfo info)
+    private static Projected<T> ProjectNode<T>(T item, TextSpatialInfo info, double referenceRotation)
     {
-        var (minU, maxU, minV, maxV) = GetLocalBounds(info);
+        var (minU, maxU, minV, maxV) = GetLocalBoundsInFrame(info, referenceRotation);
         return new Projected<T>(item, info, minU, maxU, minV, maxV, (minV + maxV) * 0.5);
+    }
+
+    internal static List<string> SplitTopLevelParagraphBreaks(string mtext)
+    {
+        var result = new List<string>();
+        if (string.IsNullOrEmpty(mtext)) return result;
+
+        var depth = 0;
+        var segmentStart = 0;
+        for (var i = 0; i < mtext.Length; i++)
+        {
+            var ch = mtext[i];
+            if (ch == '\\' && i + 1 < mtext.Length)
+            {
+                var next = mtext[i + 1];
+                if (next == 'P' && depth == 0)
+                {
+                    result.Add(mtext.Substring(segmentStart, i - segmentStart));
+                    segmentStart = i + 2;
+                    i++;
+                    continue;
+                }
+                i++; // 跳过转义字符 \\、\{、\} 及控制码首字母
+                continue;
+            }
+
+            if (ch == '{') depth++;
+            else if (ch == '}' && depth > 0) depth--;
+        }
+
+        if (segmentStart <= mtext.Length)
+        {
+            result.Add(mtext.Substring(segmentStart));
+        }
+        return result;
     }
 
     private static double ComputeMedianPositive(IEnumerable<double>? values)

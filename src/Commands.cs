@@ -8,7 +8,7 @@ namespace CadTranslate;
 
 public sealed class Commands
 {
-    [CommandMethod("CADTRANSLATE")]
+    [CommandMethod("CADTRANSLATE", CommandFlags.Modal | CommandFlags.UsePickSet)]
     public void Translate()
     {
         var document = Application.DocumentManager.MdiActiveDocument;
@@ -21,7 +21,7 @@ public sealed class Commands
         TranslationCoordinator.Run(document, ids, TranslationMode.NormalText);
     }
 
-    [CommandMethod("CADTRANSLATENOTE")]
+    [CommandMethod("CADTRANSLATENOTE", CommandFlags.Modal | CommandFlags.UsePickSet)]
     public void TranslateDesignNotes()
     {
         var document = Application.DocumentManager.MdiActiveDocument;
@@ -34,7 +34,7 @@ public sealed class Commands
         TranslationCoordinator.Run(document, ids, TranslationMode.DesignNote);
     }
 
-    [CommandMethod("CADTRANSLATETABLE")]
+    [CommandMethod("CADTRANSLATETABLE", CommandFlags.Modal | CommandFlags.UsePickSet)]
     public void TranslateTable()
     {
         var document = Application.DocumentManager.MdiActiveDocument;
@@ -121,7 +121,7 @@ public sealed class Commands
             _ => BilingualLayerViewModes.TranslatedOnly
         };
 
-        var msg = BilingualLayerService.SwitchLayerVisibility(document, mode);
+        var msg = BilingualLayerService.SwitchLayerVisibility(document, mode, allowActiveCommand: true);
         document.Editor.WriteMessage($"\n{AppVersionInfo.ProductName}：{msg}\n");
     }
 
@@ -149,7 +149,7 @@ public sealed class Commands
         TranslationHistoryWindow.ShowForDocument(document);
     }
 
-    [CommandMethod("CADTRANSLATESTYLE")]
+    [CommandMethod("CADTRANSLATESTYLE", CommandFlags.Modal | CommandFlags.UsePickSet)]
     public void AdjustTextStyle()
     {
         var document = Application.DocumentManager.MdiActiveDocument;
@@ -219,7 +219,7 @@ public sealed class Commands
         var editor = document.Editor;
         var dxfTypes = new List<string> { "TEXT", "MTEXT" };
         if (settings.IncludeMLeaders) dxfTypes.Add("MULTILEADER");
-        if (settings.IncludeBlockAttributes) dxfTypes.Add("INSERT");
+        if (settings.IncludeBlockAttributes || settings.PenetrateBlockDefinitions) dxfTypes.Add("INSERT");
         if (settings.IncludeDimensions) dxfTypes.Add("DIMENSION");
 
         var impliedIds = FilterImpliedSelection(document, dbObj => IsSupportedTextEntity(dbObj, settings));
@@ -269,8 +269,9 @@ public sealed class Commands
     private static bool IsSupportedTextEntity(DBObject obj, TranslationSettings settings) => obj switch
     {
         DBText or MText => true,
+        Table => false, // Table 继承自 BlockReference，必须先排除，避免 PickFirst 预选表格被文字命令误收
         MLeader => settings.IncludeMLeaders,
-        BlockReference => settings.IncludeBlockAttributes,
+        BlockReference => settings.IncludeBlockAttributes || settings.PenetrateBlockDefinitions,
         Dimension => settings.IncludeDimensions,
         _ => false
     };

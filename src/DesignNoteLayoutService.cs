@@ -59,22 +59,29 @@ public sealed class DesignNoteLayoutService
                 return true;
 
             case MLeader mleader:
-                if (mleader.ContentType != ContentType.MTextContent || mleader.MText is null)
+                if (mleader.ContentType != ContentType.MTextContent)
                 {
                     message = "UNSUPPORTED_MLEADER";
                     return false;
                 }
-                var leaderMText = mleader.MText;
-                if (lockHeight)
+                using (var leaderMText = mleader.MText)
                 {
-                    leaderMText.TextHeight = targetHeight;
+                    if (leaderMText is null)
+                    {
+                        message = "UNSUPPORTED_MLEADER";
+                        return false;
+                    }
+                    if (lockHeight)
+                    {
+                        leaderMText.TextHeight = targetHeight;
+                    }
+                    leaderMText.Contents = content;
+                    if (leaderMText.Width <= 0.01 && item.Snapshot.MeasuredWidth > item.Snapshot.TextHeight * 5.0)
+                    {
+                        leaderMText.Width = item.Snapshot.MeasuredWidth * 1.06;
+                    }
+                    mleader.MText = leaderMText;
                 }
-                leaderMText.Contents = content;
-                if (leaderMText.Width <= 0.01 && item.Snapshot.MeasuredWidth > item.Snapshot.TextHeight * 5.0)
-                {
-                    leaderMText.Width = item.Snapshot.MeasuredWidth * 1.06;
-                }
-                mleader.MText = leaderMText;
                 mleader.RecordGraphicsModified(true);
                 message = "多重引线定宽自动换行";
                 return true;
@@ -90,29 +97,40 @@ public sealed class DesignNoteLayoutService
                 return true;
 
             case AttributeReference attRef:
-                if (attRef.IsMTextAttribute && attRef.MTextAttribute is not null)
+                if (attRef.IsMTextAttribute)
                 {
-                    var mt = attRef.MTextAttribute;
-                    if (lockHeight)
+                    using var mt = attRef.MTextAttribute;
+                    if (mt is not null)
                     {
-                        mt.TextHeight = TextStyleAdjustCalculator.ResolveFinalHeight(
-                            mt.TextHeight > 0.001 ? mt.TextHeight : item.Snapshot.TextHeight,
-                            layout, explicitHeightOverride, out _);
+                        if (lockHeight)
+                        {
+                            mt.TextHeight = TextStyleAdjustCalculator.ResolveFinalHeight(
+                                mt.TextHeight > 0.001 ? mt.TextHeight : item.Snapshot.TextHeight,
+                                layout, explicitHeightOverride, out _);
+                        }
+                        mt.Contents = content;
+                        if (mt.Width <= 0.01 && item.Snapshot.MeasuredWidth > item.Snapshot.TextHeight * 5.0)
+                        {
+                            mt.Width = item.Snapshot.MeasuredWidth * 1.05;
+                        }
+                        attRef.MTextAttribute = mt;
+                        attRef.UpdateMTextAttribute();
+                        attRef.RecordGraphicsModified(true);
+                        message = "多行块属性定宽自动换行";
+                        return true;
                     }
-                    mt.Contents = content;
-                    if (mt.Width <= 0.01 && item.Snapshot.MeasuredWidth > item.Snapshot.TextHeight * 5.0)
-                    {
-                        mt.Width = item.Snapshot.MeasuredWidth * 1.05;
-                    }
-                    attRef.MTextAttribute = mt;
-                    attRef.UpdateMTextAttribute();
-                    attRef.RecordGraphicsModified(true);
-                    message = "多行块属性定宽自动换行";
-                    return true;
                 }
 
                 attRef.TextString = content;
-                FitSingleLineEntity(database, attRef, item.Snapshot, content, layout, out message, explicitHeightOverride);
+                if (lockHeight)
+                {
+                    ApplyUserSingleLineStyle(database, attRef, item.Snapshot, layout, explicitHeightOverride);
+                    message = $"字高锁定为 {targetHeight:0.##}";
+                }
+                else
+                {
+                    FitSingleLineEntity(database, attRef, item.Snapshot, content, layout, out message, explicitHeightOverride);
+                }
                 attRef.RecordGraphicsModified(true);
                 return true;
 
@@ -230,19 +248,16 @@ public sealed class DesignNoteLayoutService
         {
             mtext.TextStyleId = anchorDbText.TextStyleId;
             baseHeight = anchorDbText.Height > 0.001 ? anchorDbText.Height : anchorSnapshot.TextHeight;
-            mtext.Rotation = anchorDbText.Rotation;
+            try { mtext.Normal = anchorDbText.Normal; } catch { }
             anchorWidthFactor = anchorDbText.WidthFactor;
         }
         else if (anchorEntity is MText anchorMText)
         {
             mtext.TextStyleId = anchorMText.TextStyleId;
             baseHeight = anchorMText.TextHeight > 0.001 ? anchorMText.TextHeight : anchorSnapshot.TextHeight;
-            mtext.Rotation = anchorMText.Rotation;
+            try { mtext.Normal = anchorMText.Normal; } catch { }
         }
-        else
-        {
-            mtext.Rotation = block.Rotation;
-        }
+        mtext.Rotation = block.Rotation;
 
         mtext.TextHeight = TextStyleAdjustCalculator.ResolveFinalHeight(
             baseHeight, layout, explicitHeightOverride, out var lockHeight);
@@ -291,8 +306,6 @@ public sealed class DesignNoteLayoutService
             }
         }
 
-        mtext.RecordGraphicsModified(true);
-
         // 保留超链接：从被合并的原实体中取第一个带超链接（PE_URL 扩展数据）的对象复制到新 MText。
         // 只复制超链接，不复制其他第三方扩展数据，避免天正/TSSD 等插件把新 MText 误识别为其专有对象。
         CopyFirstHyperlink(transaction, block, mtext);
@@ -306,6 +319,13 @@ public sealed class DesignNoteLayoutService
             if (layout.BilingualTranslatedLayerColorIndex >= 1 && layout.BilingualTranslatedLayerColorIndex <= 255)
             {
                 try { mtext.ColorIndex = 256; } catch { }
+            }
+            if (layout.OffsetTranslatedLayerVertically)
+            {
+                var off = Math.Max(block.BlockHeight, mtext.TextHeight) + mtext.TextHeight * 0.5;
+                var dx = Math.Sin(block.Rotation) * off;
+                var dy = -Math.Cos(block.Rotation) * off;
+                try { mtext.TransformBy(Matrix3d.Displacement(new Vector3d(dx, dy, 0))); } catch { }
             }
 
             foreach (var srcItem in block.Items)
@@ -332,6 +352,8 @@ public sealed class DesignNoteLayoutService
                 }
             }
         }
+
+        mtext.RecordGraphicsModified(true);
 
         createdMTextHandle = mtext.Handle.ToString();
         actualWrittenContents = mtext.Contents ?? formattedContents;
@@ -502,7 +524,7 @@ public sealed class DesignNoteLayoutService
     internal static void FitNormalMText(MText mtext, CadTextSnapshot snapshot, string content, LayoutSettings layout)
     {
         var hasCellConstraint = snapshot.CellInnerWidth > 0.01;
-        if (mtext.Width > 0.01 || (!hasCellConstraint && snapshot.MeasuredWidth <= 0.01))
+        if (!hasCellConstraint && (mtext.Width > 0.01 || snapshot.MeasuredWidth <= 0.01))
         {
             return;
         }
@@ -513,7 +535,7 @@ public sealed class DesignNoteLayoutService
             if (hasCellConstraint)
             {
                 var safeCellWidth = Math.Max(snapshot.TextHeight * 1.5, snapshot.CellInnerWidth * 0.92);
-                if (newWidth > safeCellWidth)
+                if (mtext.Width <= 0.01 && newWidth > safeCellWidth)
                 {
                     if (RuntimeCompatibility.Contains(content, " ", StringComparison.Ordinal) &&
                         snapshot.CellInnerHeight >= snapshot.TextHeight * 2.0)
@@ -524,7 +546,18 @@ public sealed class DesignNoteLayoutService
                     else if (!RuntimeCompatibility.Contains(content, @"\W", StringComparison.OrdinalIgnoreCase))
                     {
                         var wfScale = Math.Max(0.55, Math.Min(0.95, safeCellWidth / newWidth));
-                        mtext.Contents = ApplyWidthFactorOverrideIfNeeded(content, wfScale);
+                        mtext.Contents = ApplyWidthFactorOverrideIfNeeded(content, wfScale, isRelative: true);
+                    }
+                }
+
+                // 定宽 MText 在假表格单元格内若高度明显溢出，则按 MTextMinimumScale 温和微调字号
+                if (snapshot.CellInnerHeight > 0.01 && mtext.ActualHeight > snapshot.CellInnerHeight * 1.08)
+                {
+                    var minScale = Math.Max(0.55, Math.Min(1.0, layout.MTextMinimumScale));
+                    if (minScale < 0.99)
+                    {
+                        var hScale = Math.Max(minScale, Math.Min(0.95, (snapshot.CellInnerHeight * 0.94) / mtext.ActualHeight));
+                        mtext.TextHeight *= hScale;
                     }
                 }
                 return;
@@ -548,7 +581,7 @@ public sealed class DesignNoteLayoutService
             else if (!RuntimeCompatibility.Contains(content, @"\W", StringComparison.OrdinalIgnoreCase))
             {
                 var wfScale = Math.Max(0.68, Math.Min(0.92, (snapshot.MeasuredWidth * 1.12) / newWidth));
-                mtext.Contents = ApplyWidthFactorOverrideIfNeeded(content, wfScale);
+                mtext.Contents = ApplyWidthFactorOverrideIfNeeded(content, wfScale, isRelative: true);
             }
         }
         catch
@@ -579,7 +612,7 @@ public sealed class DesignNoteLayoutService
         }
     }
 
-    private static string ApplyWidthFactorOverrideIfNeeded(string content, double widthFactor)
+    private static string ApplyWidthFactorOverrideIfNeeded(string content, double widthFactor, bool isRelative = false)
     {
         if (widthFactor >= 0.96 || widthFactor <= 0.35 || string.IsNullOrWhiteSpace(content))
         {
@@ -592,7 +625,7 @@ public sealed class DesignNoteLayoutService
         }
 
         var factorStr = widthFactor.ToString("0.##", CultureInfo.InvariantCulture);
-        return $@"{{\W{factorStr};{content}}}";
+        return isRelative ? $@"{{\W{factorStr}x;{content}}}" : $@"{{\W{factorStr};{content}}}";
     }
 
     private static void CopyCommonEntityProperties(Entity source, Entity target)

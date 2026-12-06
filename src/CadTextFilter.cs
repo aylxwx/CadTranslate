@@ -7,36 +7,131 @@ namespace CadTranslate;
 /// </summary>
 public static class CadTextFilter
 {
-    // 纯数值/标高/比例/尺寸与物理单位（不含任何实词或施工图缩写，例如 300x600mm、±0.000、12'-6"、4,000 psi、2.0 kN/m²）
-    private static readonly Regex PureMeasurementRegex = new(
-        @"^[\s\+\-±×xX\*\/\\:;,.()（）\[\]{}<>@#%&°′″'" + "\"" + @"0-9._~]+" +
-        @"(?:(?:\s*(?:mm|cm|m|km|m2|m²|m3|m³|in|ft|sf|sq\.?\s*ft|kW|W|kVA|kVar|V|A|Hz|Pa|kPa|MPa|GPa|kN|N|bar|psi|ksi|psf|pcf|CFM|GPM|BTU/h|L/s|m3/h|m³/h|kg|lb|lbs|t|℃|°C|°F|dB|dBA|%|‰|h|min|s))?" +
-        @"[\s\+\-±×xX\*\/\\:;,.()（）\[\]{}<>@#%&°′″'" + "\"" + @"0-9._~]*)*$",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(150);
 
-    // 纯工程构件编号/管径/钢筋/材料牌号（每段含字母的代号必须紧贴数字，如 DN150、C30/37、HRB400、B500B、KL1(2)、KZ-3、W12x26、#4；
-    // 绝不匹配纯英文单词或美/欧施工图缩写如 BATHROOM、STAIRS、TYP.、VIF、UNO、UON、FFL、SSL、DPC、GWB、CMU、WC、DB、O.C.、C/C）
-    private static readonly Regex PureMemberCodeRegex = new(
-        @"^[\s\+\-±()（）\[\]{}<>@#%&°′″'" + "\"" + @"0-9._~]*" +
-        @"(?:(?:[A-Za-z]{1,4}[-_]?\d+[A-Za-z0-9\-_/.()×xX*@+=]*|#\d+|\d+[A-Za-z]{1,2}\d*(?:@[0-9]+)?)" +
-        @"(?:[\s/×xX,\-+@]+(?:[A-Za-z]{1,4}[-_]?\d+[A-Za-z0-9\-_/.()×xX*@+=]*|\d+(?:\.\d+)?(?:\s*(?:mm|cm|m|kPa|MPa|kN|psi|ksi))?|#\d+))*)" +
-        @"[\s\+\-±()（）\[\]{}<>@#%&°′″'" + "\"" + @"0-9._~]*$",
-        RegexOptions.Compiled);
+    // 线性 O(N) 单位白名单（彻底替代易触发指数回溯 ReDoS 的嵌套量词正则）
+    private static readonly HashSet<string> MeasurementUnits = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "mm", "cm", "m", "km", "m2", "m²", "m3", "m³", "in", "ft", "sf", "sqft", "sq",
+        "kW", "W", "kVA", "kVar", "V", "A", "Hz", "Pa", "kPa", "MPa", "GPa", "kN", "N",
+        "bar", "psi", "ksi", "psf", "pcf", "CFM", "GPM", "BTU/h", "L/s", "m3/h", "m³/h",
+        "kg", "lb", "lbs", "t", "℃", "°C", "°F", "dB", "dBA", "%", "‰", "h", "min", "s"
+    };
+
+    private static readonly Regex MeasurementTokenRegex = new(
+        @"^[\+\-±×xX\*\/\\:;,.()（）\[\]{}<>@#%&°′″'" + "\"" + @"0-9._~]*?(?:(mm|cm|m|km|m2|m²|m3|m³|in|ft|sf|sq\.?|kW|W|kVA|kVar|V|A|Hz|Pa|kPa|MPa|GPa|kN|N|bar|psi|ksi|psf|pcf|CFM|GPM|BTU/h|L/s|m3/h|m³/h|kg|lb|lbs|t|℃|°C|°F|dB|dBA|%|‰|h|min|s))?[\+\-±×xX\*\/\\:;,.()（）\[\]{}<>@#%&°′″'" + "\"" + @"0-9._~]*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexTimeout);
+
+    // 单个构件/管径/钢筋/材料牌号词元（严格线性无重叠量词，先切词再逐词校验）
+    private static readonly Regex SingleMemberCodeTokenRegex = new(
+        @"^[\+\-±()（）\[\]{}<>@#%&°′″'" + "\"" + @"0-9._~]*" +
+        @"(?:[A-Za-z]{1,4}[-_]?\d+[A-Za-z0-9\-_/.()×xX*@+=]*|#\d+|\d+[A-Za-z]{1,2}\d*(?:@[0-9]+)?|\d+(?:\.\d+)?(?:mm|cm|m|kPa|MPa|kN|psi|ksi)?)" +
+        @"[\+\-±()（）\[\]{}<>@#%&°′″'" + "\"" + @"0-9._~]*$",
+        RegexOptions.Compiled,
+        RegexTimeout);
 
     // 显式必须翻译的含数字工程短语/序数楼层/耐火极限标记（避免被构件代号误吞）
     private static readonly Regex TranslatableNumberedPhraseRegex = new(
         @"\b(?:\d+(?:st|nd|rd|th)|\d+\s*hr|ei\s*\d+|rei\s*\d+)\b",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        RegexOptions.Compiled | RegexOptions.IgnoreCase,
+        RegexTimeout);
 
-    private static readonly Regex EnglishWordRegex = new(@"[A-Za-z]{2,}", RegexOptions.Compiled);
+    private static readonly Regex EnglishWordRegex = new(@"[A-Za-z]{2,}", RegexOptions.Compiled, RegexTimeout);
+    private static readonly Regex ShortAbbrevRegex = new(@"\b(?:[A-Za-z]\.){2,}|\b[A-Za-z][\/&][A-Za-z]\b", RegexOptions.Compiled, RegexTimeout);
+
+    private static bool IsPureMeasurementLinear(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return true;
+        var tokens = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0) return true;
+        var hasDigit = false;
+        foreach (var ch in text)
+        {
+            if (char.IsDigit(ch)) { hasDigit = true; break; }
+        }
+        if (!hasDigit) return false;
+
+        foreach (var tok in tokens)
+        {
+            // 支持复合单位（如 kN/m²、kg/m³、N/mm²、W/mK）按 '/' 拆段后线性校验
+            var subParts = tok.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            if (subParts.Length == 0) continue;
+            foreach (var part in subParts)
+            {
+                if (MeasurementUnits.Contains(part.TrimEnd('.', ',', ';', ':'))) continue;
+                try
+                {
+                    if (!MeasurementTokenRegex.IsMatch(part)) return false;
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static bool IsPureMemberCodeLinear(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var tokens = text.Split(new[] { ' ', '\t', '\r', '\n', ',' }, StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0) return false;
+        var hasCodeWithDigit = false;
+        foreach (var tok in tokens)
+        {
+            // 纯字母单词（无数字）如 BATHROOM / TYP. / VIF / O.C. 绝非纯构件代号
+            var tokHasLetter = false;
+            var tokHasDigit = false;
+            foreach (var ch in tok)
+            {
+                if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) tokHasLetter = true;
+                else if (ch >= '0' && ch <= '9') tokHasDigit = true;
+            }
+            if (tokHasLetter && !tokHasDigit)
+            {
+                if (!MeasurementUnits.Contains(tok.TrimEnd('.', ';', ':')))
+                {
+                    return false;
+                }
+                continue;
+            }
+
+            if (tokHasDigit) hasCodeWithDigit = true;
+
+            try
+            {
+                if (!SingleMemberCodeTokenRegex.IsMatch(tok)) return false;
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return false;
+            }
+        }
+        return hasCodeWithDigit;
+    }
 
     /// <summary>
     /// 判断 CAD 实体文字是否需要提交翻译。
-    /// 在中译英模式下自动跳过不含汉字的标高、轴号、尺寸、钢筋编号、管径及纯英文代号；
-    /// 在英译中模式下精准放行英文单词与美/欧图纸缩写（如 BATHROOM、TYP.、VIF、FFL、SSL、DPC、GWB、O.C.、C/C、1ST FLOOR、EI 60），
+    /// 在中译英模式下放行含汉字文本与可按目标标准转换的配筋标注（如 %%13212@200、%%1308@100/200(2)、C12@200、4%%13222），自动跳过标高、轴号、尺寸、管径及纯英文代号；
+    /// 在英译中模式下精准放行英文单词、美/欧图纸缩写与外文配筋标注（如 Ø12-200 c/c、%%c12-200 O.C.、4-Ø22、#4 @ 8" O.C.），
     /// 仅跳过纯数字、纯单位表达与纯构件编号（如 DN150、C30/37、HRB400、KL1(2)、300x600mm、12'-6"）。
     /// </summary>
-    public static bool NeedsTranslation(string rawContent, bool isMText, string sourceLanguage, bool skipCodes)
+    public static bool NeedsTranslation(string rawContent, bool isMText, string sourceLanguage, bool skipCodes, string? discipline = null)
+    {
+        if (NeedsTextTranslationOnly(rawContent, isMText, sourceLanguage, skipCodes))
+        {
+            return true;
+        }
+
+        return RebarNotationConverter.ContainsRebarNotation(rawContent, isMText, sourceLanguage, discipline);
+    }
+
+    /// <summary>
+    /// 仅检测常规自然语言/工程短语是否需要翻译（不含纯配筋触发条件），用于判断配筋预转换后是否已无需再调用大模型或词库。
+    /// </summary>
+    public static bool NeedsTextTranslationOnly(string rawContent, bool isMText, string sourceLanguage, bool skipCodes)
     {
         var stripped = MTextFormatProtector.StripForAnalysis(rawContent, isMText);
         if (string.IsNullOrWhiteSpace(stripped))
@@ -62,25 +157,39 @@ public static class CadTextFilter
         if (string.Equals(sourceLanguage, "en", StringComparison.OrdinalIgnoreCase))
         {
             var trimmed = stripped.Trim();
-            // 单字母或纯数字符号（含美标缩写带点如 O.C. / E.W. / C/C 时先检测是否含字母缩写模式）
-            var hasLetterWord = EnglishWordRegex.IsMatch(trimmed) ||
-                                Regex.IsMatch(trimmed, @"\b(?:[A-Za-z]\.){2,}|\b[A-Za-z][\/&][A-Za-z]\b");
+            bool hasLetterWord;
+            try
+            {
+                hasLetterWord = EnglishWordRegex.IsMatch(trimmed) || ShortAbbrevRegex.IsMatch(trimmed);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                return true;
+            }
+
             if (!hasLetterWord)
             {
                 return false;
             }
 
-            if (TranslatableNumberedPhraseRegex.IsMatch(trimmed))
+            try
+            {
+                if (TranslatableNumberedPhraseRegex.IsMatch(trimmed))
+                {
+                    return true;
+                }
+            }
+            catch (RegexMatchTimeoutException)
             {
                 return true;
             }
 
-            if (PureMeasurementRegex.IsMatch(trimmed))
+            if (IsPureMeasurementLinear(trimmed))
             {
                 return false;
             }
 
-            if (PureMemberCodeRegex.IsMatch(trimmed))
+            if (IsPureMemberCodeLinear(trimmed))
             {
                 return false;
             }

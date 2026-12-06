@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$version = "1.0.0"
+$version = "1.1.0"
 Push-Location $root
 
 try {

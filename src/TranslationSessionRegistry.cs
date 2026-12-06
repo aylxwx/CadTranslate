@@ -17,8 +17,22 @@ internal interface ICancellableTranslationSession
 internal static class TranslationSessionRegistry
 {
     private static readonly ConcurrentDictionary<string, ICancellableTranslationSession> Sessions = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<Document, byte> ActivePreviewDocuments = new();
     private static readonly object HookLock = new();
     private static bool _hooked;
+
+    public static bool HasActivePreview(Document? document) =>
+        document is not null && ActivePreviewDocuments.ContainsKey(document);
+
+    public static void RegisterPreview(Document? document)
+    {
+        if (document is not null) ActivePreviewDocuments[document] = 1;
+    }
+
+    public static void UnregisterPreview(Document? document)
+    {
+        if (document is not null) ActivePreviewDocuments.TryRemove(document, out _);
+    }
 
     public static void EnsureInitialized()
     {
@@ -112,14 +126,20 @@ internal static class TranslationSessionRegistry
     }
 
     /// <summary>
-    /// 判断目标图纸当前是否允许后台写库：没有正在执行的命令（包括 MOVE/STRETCH/夹点编辑等），
-    /// 且活动图纸的命令行处于空闲状态。定时器在命令进行中触发时必须跳过，等待下一次空闲再写回。
+    /// 判断目标图纸当前是否允许写库：
+    /// - allowActiveCommand = false（默认，供后台定时器/Idle/非模态窗口使用）：要求无命令运行且活动图纸命令行空闲；
+    /// - allowActiveCommand = true（供同步 [CommandMethod] 命令如 CADTRANSLATELAYER / CADTRANSLATEALL 使用）：允许当前命令自身执行写库，避免命令自锁。
     /// </summary>
-    public static bool IsDocumentReadyForWrite(Document? document)
+    public static bool IsDocumentReadyForWrite(Document? document, bool allowActiveCommand = false)
     {
         if (!IsDocumentAlive(document))
         {
             return false;
+        }
+
+        if (allowActiveCommand)
+        {
+            return true;
         }
 
         try
@@ -167,6 +187,10 @@ internal static class TranslationSessionRegistry
 
     private static void OnDocumentToBeDestroyed(object sender, DocumentCollectionEventArgs e)
     {
+        if (e.Document is not null)
+        {
+            ActivePreviewDocuments.TryRemove(e.Document, out _);
+        }
         CancelForDocument(e.Document, "图纸即将关闭，后台翻译任务已安全中止。");
     }
 }

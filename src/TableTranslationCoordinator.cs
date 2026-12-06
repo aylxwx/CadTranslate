@@ -76,6 +76,13 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
             return;
         }
 
+        if (ProviderTypes.IsLocalOffline(settings.Provider.Type) &&
+            !LocalOfflineTranslationProvider.IsSupportedLanguagePair(settings.Provider.SourceLanguage, settings.Provider.TargetLanguage))
+        {
+            document.Editor.WriteMessage($"\n{AppVersionInfo.ProductName}：当前处于「非AI翻译 [灰度]」模式，目前支持中英互译，其他语种请在「翻译设置」切回 AI 大模型接口。\n");
+            return;
+        }
+
         var tables = Extract(document.Database, ids, settings);
         if (tables.Count == 0)
         {
@@ -104,7 +111,7 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
             _flushTimer = new DispatcherTimer(
                 TimeSpan.FromMilliseconds(80),
                 DispatcherPriority.Background,
-                (_, _) => DrainCompleted(),
+                OnFlushTimerTick,
                 Dispatcher.CurrentDispatcher);
             _flushTimer.Start();
         }
@@ -128,7 +135,8 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
             $"\nTABLE 翻译（{langLabel}）：已识别 {_totalTables} 个原生表格（待译 {totalCells} 个单元格，合并单元格已自动去重）。" +
             $"将按“自动换行 → 视觉宽度微调字号 → 按行安全增高”适配。（输入 CADTRANSLATECANCEL 可中止）\n");
 
-        _ = Task.Run(() => TranslateWorkerAsync(tables, settings, _cts.Token));
+        var workerTask = Task.Run(() => TranslateWorkerAsync(tables, settings, _cts.Token));
+        _ = workerTask.ContinueWith(_ => { try { _cts.Dispose(); } catch { } }, TaskScheduler.Default);
     }
 
     private static List<TableSnapshot> Extract(Database database, IReadOnlyCollection<ObjectId> ids, AppSettings settings)
@@ -256,12 +264,11 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
         }
     }
 
+    private void OnFlushTimerTick(object? sender, EventArgs e) => DrainCompleted();
+
     private async Task<TableOutcome> TranslateTableAsync(TableSnapshot table, AppSettings settings, CancellationToken cancellationToken)
     {
-        var usePlaceholderLock = _glossaryMode == GlossaryConstraintModes.PlaceholderLock && _glossaryMatcher is not null && !_glossaryMatcher.IsEmpty;
-        var allowExactFastPath = settings.Translation.UseExactGlossaryFastPath &&
-                                 _glossaryMode != GlossaryConstraintModes.Off &&
-                                 _glossaryMatcher is not null && !_glossaryMatcher.IsEmpty;
+        var ctx = TextPipelineContext.Create(settings, _glossaryMatcher);
         var pendingCells = new List<PreparedCell>();
         var skipped = new List<string>();
         var translated = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -281,67 +288,27 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
                 continue;
             }
 
-            var (formatted, formatTokens) = MTextFormatProtector.Protect(cell.Source, isMText: true);
-            string protectedText;
-            IReadOnlyDictionary<string, string> allTokens;
-            if (usePlaceholderLock)
-            {
-                var (termProtected, termTokens) = _glossaryMatcher!.ProtectTerms(formatted);
-                protectedText = termProtected;
-                allTokens = formatTokens.Concat(termTokens).ToDictionary(x => x.Key, x => x.Value);
-            }
-            else
-            {
-                protectedText = formatted;
-                allTokens = formatTokens;
-            }
-
-            if (_sessionCache.TryGetValue(protectedText, out var cachedRaw))
+            var prepared = TextTranslationPipeline.Prepare(cell.Source, isMText: true, isDimension: false, ctx);
+            if (TextTranslationPipeline.TryResolveLocalFastPath(prepared, ctx, out var fastCell, out _))
             {
                 Interlocked.Increment(ref _cacheHits);
-                if (TryRestoreCell(cachedRaw, allTokens, out var restored))
-                {
-                    translated[id] = restored!;
-                    continue;
-                }
-            }
-            else if (settings.Translation.UseTranslationMemory && formatTokens.Count == 0 &&
-                     TranslationMemoryService.Default.TryLookup(
-                         protectedText,
-                         settings.Provider.SourceLanguage,
-                         settings.Provider.TargetLanguage,
-                         settings.Translation.DrawingStandard,
-                         out var tmVerifiedHit,
-                         out var isTmVerified) && isTmVerified)
-            {
-                _sessionCache[protectedText] = tmVerifiedHit;
-                Interlocked.Increment(ref _cacheHits);
-                translated[id] = tmVerifiedHit;
-                continue;
-            }
-            else if (allowExactFastPath && _glossaryMatcher!.TryExactMatch(protectedText, out var exactHit))
-            {
-                _sessionCache[protectedText] = exactHit;
-                Interlocked.Increment(ref _cacheHits);
-                translated[id] = exactHit;
-                continue;
-            }
-            else if (settings.Translation.UseTranslationMemory && formatTokens.Count == 0 &&
-                     TranslationMemoryService.Default.TryLookup(
-                         protectedText,
-                         settings.Provider.SourceLanguage,
-                         settings.Provider.TargetLanguage,
-                         settings.Translation.DrawingStandard,
-                         out var tmAutoHit,
-                         out _))
-            {
-                _sessionCache[protectedText] = tmAutoHit;
-                Interlocked.Increment(ref _cacheHits);
-                translated[id] = tmAutoHit;
+                translated[id] = fastCell;
                 continue;
             }
 
-            pendingCells.Add(new PreparedCell(id, cell, protectedText, allTokens));
+            var allTokens = prepared.TermTokens.Count == 0
+                ? prepared.FormatTokens
+                : prepared.FormatTokens.Concat(prepared.TermTokens).ToDictionary(x => x.Key, x => x.Value);
+
+            if (_sessionCache.TryGetValue(prepared.CacheKey, out var cachedRaw) &&
+                TextTranslationPipeline.TryRestoreCombinedTokens(cachedRaw, allTokens, _glossary, out var restored, out _))
+            {
+                Interlocked.Increment(ref _cacheHits);
+                translated[id] = restored;
+                continue;
+            }
+
+            pendingCells.Add(new PreparedCell(id, cell, prepared.FinalProtectedText, prepared.CacheKey, allTokens));
         }
 
         if (pendingCells.Count == 0)
@@ -410,10 +377,10 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
         var groups = new Dictionary<string, List<PreparedCell>>(StringComparer.Ordinal);
         foreach (var cell in batchCells)
         {
-            if (!groups.TryGetValue(cell.ProtectedText, out var list))
+            if (!groups.TryGetValue(cell.CacheKey, out var list))
             {
                 list = new List<PreparedCell>();
-                groups[cell.ProtectedText] = list;
+                groups[cell.CacheKey] = list;
                 uniqueCells.Add(cell);
             }
             list.Add(cell);
@@ -447,26 +414,25 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
         {
             if (!resultMap.TryGetValue(rep.Id, out var rawTranslated))
             {
-                batchFailed += groups[rep.ProtectedText].Count;
+                batchFailed += groups[rep.CacheKey].Count;
                 continue;
             }
 
-            _sessionCache[rep.ProtectedText] = rawTranslated;
-            var duplicates = groups[rep.ProtectedText];
-            for (var i = 0; i < duplicates.Count; i++)
+            var duplicates = groups[rep.CacheKey];
+            if (TextTranslationPipeline.TryRestoreCombinedTokens(rawTranslated, rep.Tokens, _glossary, out var repRestored, out _))
             {
-                var targetCell = duplicates[i];
-                if (i > 0) Interlocked.Increment(ref _cacheHits);
-
-                if (TryRestoreCell(rawTranslated, targetCell.Tokens, out var restored))
+                _sessionCache[rep.CacheKey] = rawTranslated;
+                for (var i = 0; i < duplicates.Count; i++)
                 {
-                    translated[targetCell.Id] = restored!;
+                    var targetCell = duplicates[i];
+                    if (i > 0) Interlocked.Increment(ref _cacheHits);
+                    translated[targetCell.Id] = repRestored;
                 }
-                else
-                {
-                    batchFailed++;
-                    skipped.Add($"{targetCell.Id}：占位符或格式标记恢复失败");
-                }
+            }
+            else
+            {
+                batchFailed += duplicates.Count;
+                skipped.Add($"{rep.Id}：占位符或格式标记恢复失败");
             }
         }
 
@@ -765,20 +731,20 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
                 }
             }
 
-            if (applied > 0 && _settings?.Translation.UseTranslationMemory != false &&
+            if (applied > 0 && committedHistory.Count > 0 && _settings?.Translation.UseTranslationMemory != false &&
                 outputMode is TranslationOutputModes.Replace or TranslationOutputModes.BilingualSeparateLayer)
             {
                 try
                 {
-                    var tmPairs = new List<(string, string)>();
-                    foreach (var p in outcome.Translations)
-                    {
-                        if (cellLookupLocalTryGet(outcome.Table.Cells, p.Key, out var origCellText))
-                        {
-                            var formattedVal = DrawingStandardFormatter.Format(p.Value, dstLang, drawingStandard, usUppercaseStyle, isMText: true);
-                            tmPairs.Add((origCellText, formattedVal));
-                        }
-                    }
+                    // 仅将实际已提交写入的纯文本单元格沉淀入 TM，跳过冲突/含控制码单元格
+                    var tmPairs = committedHistory
+                        .Where(h => string.Equals(h.Kind, HistoryEntryKinds.TableCell, StringComparison.OrdinalIgnoreCase) &&
+                                    !string.IsNullOrWhiteSpace(h.SourceContent) &&
+                                    !string.IsNullOrWhiteSpace(h.CurrentTranslatedContent) &&
+                                    MTextFormatProtector.Protect(h.SourceContent, isMText: true).Tokens.Count == 0 &&
+                                    MTextFormatProtector.Protect(h.CurrentTranslatedContent, isMText: true).Tokens.Count == 0)
+                        .Select(h => (h.SourceContent, h.CurrentTranslatedContent))
+                        .ToList();
                     if (tmPairs.Count > 0)
                     {
                         TranslationMemoryService.Default.RecordBatch(tmPairs, srcLang, dstLang, drawingStandard, _settings?.Translation.Discipline, isVerified: false);
@@ -804,7 +770,16 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
         if (_ended) return;
         _ended = true;
 
-        try { _flushTimer?.Stop(); _flushTimer = null; } catch { }
+        try
+        {
+            if (_flushTimer is not null)
+            {
+                _flushTimer.Stop();
+                _flushTimer.Tick -= OnFlushTimerTick;
+                _flushTimer = null;
+            }
+        }
+        catch { }
         try { Application.Idle -= OnIdle; } catch { }
         TranslationSessionRegistry.Unregister(_requestId);
 
@@ -841,22 +816,7 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
             try { _document!.Editor.WriteMessage($"\n{summary}\n"); } catch { }
         }
 
-        try { _cts.Dispose(); } catch { }
-    }
-
-    private static bool cellLookupLocalTryGet(IReadOnlyList<TableCellSnapshot> cells, string key, out string source)
-    {
-        foreach (var cell in cells)
-        {
-            if ($"{cell.Row}:{cell.Column}" == key)
-            {
-                source = cell.Source;
-                return !string.IsNullOrWhiteSpace(source);
-            }
-        }
-
-        source = string.Empty;
-        return false;
+        // _cts 由后台任务结束后统一释放，避免取消瞬间提前 Dispose 引发并发异常
     }
 
     private static bool IsAuthError(Exception ex)
@@ -864,7 +824,11 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
         if (ex is HttpRequestException http)
         {
             var code = RuntimeCompatibility.GetStatusCode(http);
-            return code is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound;
+            return code is HttpStatusCode.Unauthorized
+                or HttpStatusCode.Forbidden
+                or HttpStatusCode.NotFound
+                or (HttpStatusCode)402
+                or (HttpStatusCode)429;
         }
         return false;
     }
@@ -873,6 +837,7 @@ public sealed class TableTranslationCoordinator : ICancellableTranslationSession
         string Id,
         TableCellSnapshot Cell,
         string ProtectedText,
+        string CacheKey,
         IReadOnlyDictionary<string, string> Tokens);
 
     private sealed record TableSnapshot(

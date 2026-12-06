@@ -90,7 +90,12 @@ public static class ExcelRoundtripService
 
             if (snap.HasFormatRisk ||
                 CadTextFilter.MatchesProtectedKeywords(snap.SourceContent, snap.OwnerBlockName, settings.Translation.ProtectedKeywords) ||
-                !CadTextFilter.NeedsTranslation(snap.SourceContent, snap.IsMText, settings.Provider.SourceLanguage, settings.Translation.SkipNonTranslatableCodes))
+                !CadTextFilter.NeedsTranslation(
+                    snap.SourceContent,
+                    snap.IsMText,
+                    settings.Provider.SourceLanguage,
+                    settings.Translation.SkipNonTranslatableCodes,
+                    settings.Translation.Discipline))
             {
                 continue;
             }
@@ -102,7 +107,7 @@ public static class ExcelRoundtripService
                 ? $"图块:{snap.OwnerBlockName}"
                 : ResolveOwnerSpaceLabel(tx, snap.OwnerId, spaceNameCache);
 
-            var (preFill, note) = TryResolveOfflineMatch(snap.SourceContent, settings, matcher);
+            var (preFill, note) = TryResolveOfflineMatch(snap.SourceContent, snap.IsMText, settings, matcher);
             list.Add(new RoundtripExportRow(
                 spaceLabel,
                 snap.Layer,
@@ -151,7 +156,7 @@ public static class ExcelRoundtripService
                         cell.IsContentEditable == false || cell.IsLinked == true || !cell.FieldId.IsNull ||
                         MTextFormatProtector.HasUnsupportedSyntax(raw) ||
                         CadTextFilter.MatchesProtectedKeywords(raw, null, settings.Translation.ProtectedKeywords) ||
-                        !CadTextFilter.NeedsTranslation(raw, isMText: true, settings.Provider.SourceLanguage, settings.Translation.SkipNonTranslatableCodes))
+                        !CadTextFilter.NeedsTranslation(raw, isMText: true, settings.Provider.SourceLanguage, settings.Translation.SkipNonTranslatableCodes, settings.Translation.Discipline))
                     {
                         continue;
                     }
@@ -160,7 +165,7 @@ public static class ExcelRoundtripService
                     if (!seenTokens.Add(token)) continue;
 
                     var cellHeight = cell.TextHeight.HasValue && cell.TextHeight.Value > 0.001 ? cell.TextHeight.Value : 2.5;
-                    var (preFill, note) = TryResolveOfflineMatch(raw, settings, matcher);
+                    var (preFill, note) = TryResolveOfflineMatch(raw, isMText: true, settings, matcher);
                     list.Add(new RoundtripExportRow(
                         spaceLabel,
                         table.Layer ?? "0",
@@ -214,35 +219,38 @@ public static class ExcelRoundtripService
             settings.Translation.Discipline,
             settings.Translation.DrawingStandard);
 
-        // 按相同原文去重后分批发送，成倍减少请求耗时与 Token
-        var groupsByProtected = new Dictionary<string, List<(int RowIdx, IReadOnlyDictionary<string, string> FormatTokens)>>(StringComparer.Ordinal);
+        var pipelineCtx = TextPipelineContext.Create(settings, matcher);
+
+        // 按统一管线构造复合缓存键（含 Dimension 与专业配筋口径），成倍减少请求耗时与 Token
+        var groupsByCacheKey = new Dictionary<string, (PreparedTextPayload Prepared, List<int> RowIndices)>(StringComparer.Ordinal);
         foreach (var rowIdx in pendingIndices)
         {
             var row = updated[rowIdx];
-            var (prot, fmtTokens) = MTextFormatProtector.Protect(row.RawSourceContent, row.IsMText);
-            if (!groupsByProtected.TryGetValue(prot, out var bucket))
+            var isDim = string.Equals(row.ObjectType, "Dimension", StringComparison.OrdinalIgnoreCase);
+            var prepared = TextTranslationPipeline.Prepare(row.RawSourceContent, row.IsMText, isDim, pipelineCtx);
+            if (!groupsByCacheKey.TryGetValue(prepared.CacheKey, out var bucket))
             {
-                bucket = new List<(int, IReadOnlyDictionary<string, string>)>();
-                groupsByProtected[prot] = bucket;
+                bucket = (prepared, new List<int>());
+                groupsByCacheKey[prepared.CacheKey] = bucket;
             }
-            bucket.Add((rowIdx, fmtTokens));
+            bucket.RowIndices.Add(rowIdx);
         }
 
-        var uniqueKeys = groupsByProtected.Keys.ToList();
+        var uniqueItems = groupsByCacheKey.Values.ToList();
         var batchSize = Math.Max(1, Math.Min(25, settings.Translation.BatchSize));
-        var totalBatches = (uniqueKeys.Count + batchSize - 1) / batchSize;
+        var totalBatches = (uniqueItems.Count + batchSize - 1) / batchSize;
 
         for (var b = 0; b < totalBatches; b++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var slice = uniqueKeys.Skip(b * batchSize).Take(batchSize).ToList();
+            var slice = uniqueItems.Skip(b * batchSize).Take(batchSize).ToList();
             var hints = glossaryMode == GlossaryConstraintModes.PromptHints && !matcher.IsEmpty
-                ? matcher.FindRelevantTerms(slice, 40)
+                ? matcher.FindRelevantTerms(slice.Select(x => x.Prepared.FinalProtectedText), 40)
                 : null;
 
-            var requests = slice.Select((text, idx) => new TranslationRequestItem(
+            var requests = slice.Select((entry, idx) => new TranslationRequestItem(
                 $"R{idx}",
-                text,
+                entry.Prepared.FinalProtectedText,
                 null,
                 null,
                 null,
@@ -259,20 +267,28 @@ public static class ExcelRoundtripService
                     continue;
                 }
 
-                var key = slice[localIdx];
-                foreach (var (rowIdx, fmtTokens) in groupsByProtected[key])
+                var (prepared, rowIndices) = slice[localIdx];
+                if (!TextTranslationPipeline.TryRestoreAllTokens(
+                        res.TranslatedText!,
+                        prepared.FormatTokens,
+                        prepared.TermTokens,
+                        glossarySvc,
+                        out var restored,
+                        out _))
+                {
+                    continue;
+                }
+
+                foreach (var rowIdx in rowIndices)
                 {
                     var row = updated[rowIdx];
-                    if (MTextFormatProtector.TryRestore(res.TranslatedText!, fmtTokens, out var restored, out _) && restored is not null)
-                    {
-                        var formatted = DrawingStandardFormatter.Format(
-                            restored,
-                            settings.Provider.TargetLanguage,
-                            settings.Translation.DrawingStandard,
-                            settings.Translation.UsUppercaseStyle,
-                            row.IsMText);
-                        updated[rowIdx] = row with { PreFilledTranslation = formatted, Note = "AI初译(待审校)" };
-                    }
+                    var formatted = DrawingStandardFormatter.Format(
+                        restored,
+                        settings.Provider.TargetLanguage,
+                        settings.Translation.DrawingStandard,
+                        settings.Translation.UsUppercaseStyle,
+                        row.IsMText);
+                    updated[rowIdx] = row with { PreFilledTranslation = formatted, Note = "AI初译(待审校)" };
                 }
             }
 
@@ -332,7 +348,6 @@ public static class ExcelRoundtripService
         var tokenCol = FindColumn(sheet.Headers, "定位令牌", "token", "句柄") ?? 4;
         var hashCol = FindColumn(sheet.Headers, "校验码", "hash") ?? 5;
         var heightCol = FindColumn(sheet.Headers, "字高", "height") ?? 6;
-        var sourceCol = FindColumn(sheet.Headers, "原文", "source") ?? 7;
         var targetCol = FindColumn(sheet.Headers, "审定译文", "译文", "translated", "target") ?? 8;
 
         var applied = 0;
@@ -343,6 +358,8 @@ public static class ExcelRoundtripService
         var committedHistory = new List<TranslationHistoryEntry>();
         var verifiedTmPairs = new List<(string Source, string Target)>();
         var penetratedBlockDefIds = new HashSet<ObjectId>();
+        var touchedTables = new Dictionary<ObjectId, Table>();
+        var bilingualClonedTables = new Dictionary<string, (Table ClonedTable, string DstLayer, string OrigLayer)>(StringComparer.OrdinalIgnoreCase);
 
         var layout = settings.Layout;
         var outputMode = TranslationOutputModes.Normalize(settings.Translation.OutputMode);
@@ -404,8 +421,21 @@ public static class ExcelRoundtripService
                     }
 
                     var finalCad = CadTextFilter.FormatOutput(snap.SourceContent, candidateCad, snap.SupportsMultiLine, outputMode);
+                    if (snap.IsMText && !MTextFormatProtector.HasBalancedBraces(finalCad))
+                    {
+                        warnings.Add($"跳过 {token}：多行译文花括号 {{}} 不配对。");
+                        continue;
+                    }
+
                     if (outputMode == TranslationOutputModes.BilingualSeparateLayer)
                     {
+                        if (BilingualLayerNaming.IsSourceTextLayer(snap.Layer) ||
+                            BilingualLayerNaming.IsTranslatedTextLayer(snap.Layer))
+                        {
+                            warnings.Add($"跳过 {token}：实体已位于双语专层（{snap.Layer}），避免重复嵌套分图层。");
+                            continue;
+                        }
+
                         if (BilingualLayerService.TryWriteSingleEntityToSeparateLayer(
                                 outer,
                                 document.Database,
@@ -418,7 +448,7 @@ public static class ExcelRoundtripService
                                 out var dstLayer,
                                 out var origLayer,
                                 out var written,
-                                out _))
+                                out var sepErr))
                         {
                             committedHistory.Add(new TranslationHistoryEntry
                             {
@@ -443,6 +473,10 @@ public static class ExcelRoundtripService
                             });
                             verifiedTmPairs.Add((snap.SourceContent, candidateCad));
                             applied++;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(sepErr))
+                        {
+                            warnings.Add($"跳过 {token}：{sepErr}");
                         }
                     }
                     else
@@ -488,15 +522,15 @@ public static class ExcelRoundtripService
                     }
 
                     if (!TryResolveHandle(document.Database, parts[1], out var tblId) || tblId.IsErased ||
-                        outer.GetObject(tblId, OpenMode.ForWrite, false) is not Table table ||
-                        tRow < 0 || tRow >= table.Rows.Count || tCol < 0 || tCol >= table.Columns.Count)
+                        outer.GetObject(tblId, OpenMode.ForWrite, false) is not Table srcTable ||
+                        tRow < 0 || tRow >= srcTable.Rows.Count || tCol < 0 || tCol >= srcTable.Columns.Count)
                     {
                         missing++;
                         continue;
                     }
 
-                    var liveCell = table.Cells[tRow, tCol];
-                    var origCellText = liveCell.TextString ?? string.Empty;
+                    var srcCell = srcTable.Cells[tRow, tCol];
+                    var origCellText = srcCell.TextString ?? string.Empty;
                     if (skipSourceChangedConflicts &&
                         !string.IsNullOrWhiteSpace(expectedHash) &&
                         !string.Equals(AuditLogger.Hash(origCellText), expectedHash, StringComparison.OrdinalIgnoreCase))
@@ -506,39 +540,148 @@ public static class ExcelRoundtripService
                     }
 
                     var candidateCad = TranslationHistoryService.ConvertDisplayToCadText(rawTargetDisplay, supportsMultiLine: true);
+                    if (string.Equals(candidateCad.Trim(), origCellText.Trim(), StringComparison.Ordinal))
+                    {
+                        skippedEmpty++;
+                        continue;
+                    }
+
                     var finalVal = CadTextFilter.FormatOutput(origCellText, candidateCad, supportsMultiLine: true, outputMode);
-                    liveCell.TextString = finalVal;
+                    if (!MTextFormatProtector.HasBalancedBraces(finalVal))
+                    {
+                        warnings.Add($"跳过 {token}：表格单元格译文花括号 {{}} 不配对。");
+                        continue;
+                    }
+
+                    Table writeTable = srcTable;
+                    var isTableBilingualClone = outputMode == TranslationOutputModes.BilingualSeparateLayer;
+                    if (isTableBilingualClone)
+                    {
+                        var tableHandleKey = srcTable.Handle.ToString();
+                        if (!bilingualClonedTables.TryGetValue(tableHandleKey, out var clonedInfo))
+                        {
+                            var origLayer = string.IsNullOrWhiteSpace(srcTable.Layer) ? "0" : srcTable.Layer;
+                            if (BilingualLayerNaming.IsSourceTextLayer(origLayer) || BilingualLayerNaming.IsTranslatedTextLayer(origLayer))
+                            {
+                                warnings.Add($"跳过 {token}：表格已位于双语专层（{origLayer}）。");
+                                continue;
+                            }
+                            if (!srcTable.OwnerId.IsValid || outer.GetObject(srcTable.OwnerId, OpenMode.ForWrite, false) is not BlockTableRecord ownerBtr)
+                            {
+                                warnings.Add($"跳过 {token}：无法打开表格所属空间容器。");
+                                continue;
+                            }
+
+                            var (srcLayer, dstLayer) = BilingualLayerNaming.BuildLayerPair(origLayer, dstLang);
+                            BilingualLayerService.EnsureDerivedLayer(outer, document.Database, origLayer, srcLayer, 0);
+                            BilingualLayerService.EnsureDerivedLayer(outer, document.Database, origLayer, dstLayer, layout.BilingualTranslatedLayerColorIndex);
+
+                            srcTable.Layer = srcLayer;
+                            srcTable.RecordGraphicsModified(true);
+                            var clonedTable = (Table)srcTable.Clone();
+                            clonedTable.Layer = dstLayer;
+                            ownerBtr.AppendEntity(clonedTable);
+                            outer.AddNewlyCreatedDBObject(clonedTable, true);
+                            if (layout.OffsetTranslatedLayerVertically)
+                            {
+                                try
+                                {
+                                    var tblH = Math.Max(10.0, srcTable.Height);
+                                    clonedTable.TransformBy(Autodesk.AutoCAD.Geometry.Matrix3d.Displacement(
+                                        new Autodesk.AutoCAD.Geometry.Vector3d(0, -tblH * 1.08, 0)));
+                                }
+                                catch { }
+                            }
+
+                            clonedInfo = (clonedTable, dstLayer, origLayer);
+                            bilingualClonedTables[tableHandleKey] = clonedInfo;
+                            committedHistory.Add(new TranslationHistoryEntry
+                            {
+                                Timestamp = now,
+                                Command = "CADTRANSLATEIMPORT",
+                                SourceLanguage = srcLang,
+                                TargetLanguage = dstLang,
+                                OutputMode = outputMode,
+                                Kind = HistoryEntryKinds.BilingualClonedTable,
+                                EntityType = "TABLE (双语译文层)",
+                                Layer = dstLayer,
+                                OriginalLayer = origLayer,
+                                TargetHandle = clonedTable.Handle.ToString(),
+                                SourceEntityHandle = srcTable.Handle.ToString(),
+                                SourceContent = $"[表格 {srcTable.Rows.Count}×{srcTable.Columns.Count}]",
+                                InitialTranslatedContent = $"[表格译文层导入]",
+                                CurrentTranslatedContent = $"[表格译文层导入]",
+                                SupportsMultiLine = true,
+                                IsMText = true,
+                                Status = HistoryEntryStatuses.Edited
+                            });
+                        }
+
+                        writeTable = clonedInfo.ClonedTable;
+                    }
+
+                    var writeCell = writeTable.Cells[tRow, tCol];
+                    writeCell.TextString = finalVal;
                     if (TextStyleAdjustCalculator.TryParsePreviewHeight(rawHeightText, out var parsedCellH, out var restoreCellOrig) &&
                         !restoreCellOrig && parsedCellH > 0.05)
                     {
-                        liveCell.TextHeight = parsedCellH;
+                        writeCell.TextHeight = parsedCellH;
                     }
-                    table.GenerateLayout();
-                    table.RecordGraphicsModified(true);
+                    touchedTables[writeTable.ObjectId] = writeTable;
 
-                    committedHistory.Add(new TranslationHistoryEntry
+                    if (!isTableBilingualClone)
                     {
-                        Timestamp = now,
-                        Command = "CADTRANSLATEIMPORT",
-                        SourceLanguage = srcLang,
-                        TargetLanguage = dstLang,
-                        OutputMode = outputMode,
-                        Kind = HistoryEntryKinds.TableCell,
-                        EntityType = $"TABLE [R{tRow + 1},C{tCol + 1}]",
-                        Layer = table.Layer ?? "0",
-                        TargetHandle = table.Handle.ToString(),
-                        TableRow = tRow,
-                        TableColumn = tCol,
-                        SourceContent = origCellText,
-                        InitialTranslatedContent = finalVal,
-                        CurrentTranslatedContent = finalVal,
-                        SupportsMultiLine = true,
-                        IsMText = true,
-                        Status = HistoryEntryStatuses.Edited
-                    });
+                        committedHistory.Add(new TranslationHistoryEntry
+                        {
+                            Timestamp = now,
+                            Command = "CADTRANSLATEIMPORT",
+                            SourceLanguage = srcLang,
+                            TargetLanguage = dstLang,
+                            OutputMode = outputMode,
+                            Kind = HistoryEntryKinds.TableCell,
+                            EntityType = $"TABLE [R{tRow + 1},C{tCol + 1}]",
+                            Layer = writeTable.Layer ?? "0",
+                            TargetHandle = writeTable.Handle.ToString(),
+                            TableRow = tRow,
+                            TableColumn = tCol,
+                            SourceContent = origCellText,
+                            InitialTranslatedContent = finalVal,
+                            CurrentTranslatedContent = finalVal,
+                            SupportsMultiLine = true,
+                            IsMText = true,
+                            Status = HistoryEntryStatuses.Edited
+                        });
+                    }
+
                     verifiedTmPairs.Add((origCellText, candidateCad));
                     applied++;
                 }
+            }
+
+            // 批量刷新所有已修改表格（每张表仅执行一次 GenerateLayout，大幅提升大表格回填性能）
+            foreach (var tbl in touchedTables.Values)
+            {
+                try { tbl.GenerateLayout(); } catch { }
+                tbl.RecordGraphicsModified(true);
+            }
+
+            // 标记受穿透图块修改影响的全部图块实例
+            foreach (var btrId in penetratedBlockDefIds)
+            {
+                try
+                {
+                    if (!btrId.IsValid || btrId.IsErased) continue;
+                    if (outer.GetObject(btrId, OpenMode.ForRead, false) is not BlockTableRecord btr || btr.IsLayout) continue;
+                    foreach (ObjectId refId in btr.GetBlockReferenceIds(true, false))
+                    {
+                        if (!refId.IsValid || refId.IsErased) continue;
+                        if (outer.GetObject(refId, OpenMode.ForWrite, false) is BlockReference br)
+                        {
+                            br.RecordGraphicsModified(true);
+                        }
+                    }
+                }
+                catch { }
             }
 
             outer.Commit();
@@ -631,9 +774,29 @@ public static class ExcelRoundtripService
 
     private static (string PreFill, string Note) TryResolveOfflineMatch(
         string rawSource,
+        bool isMText,
         AppSettings settings,
         GlossaryService.GlossaryMatcher matcher)
     {
+        if (RebarNotationConverter.TryTranslatePureRebarFastPath(
+                rawSource,
+                isMText: isMText,
+                settings.Provider.SourceLanguage,
+                settings.Provider.TargetLanguage,
+                settings.Translation.DrawingStandard,
+                settings.Translation.UsUppercaseStyle,
+                out var rebarHit,
+                settings.Translation.Discipline))
+        {
+            var formatted = DrawingStandardFormatter.Format(
+                rebarHit,
+                settings.Provider.TargetLanguage,
+                settings.Translation.DrawingStandard,
+                settings.Translation.UsUppercaseStyle,
+                isMText: isMText);
+            return (formatted, "配筋标准直译");
+        }
+
         if (settings.Translation.UseTranslationMemory &&
             TranslationMemoryService.Default.TryLookup(
                 rawSource,
@@ -648,7 +811,7 @@ public static class ExcelRoundtripService
                 settings.Provider.TargetLanguage,
                 settings.Translation.DrawingStandard,
                 settings.Translation.UsUppercaseStyle,
-                isMText: true);
+                isMText: isMText);
             return (formatted, verified ? "记忆库(人工审定)" : "记忆库(自动缓存)");
         }
 
@@ -659,7 +822,7 @@ public static class ExcelRoundtripService
                 settings.Provider.TargetLanguage,
                 settings.Translation.DrawingStandard,
                 settings.Translation.UsUppercaseStyle,
-                isMText: true);
+                isMText: isMText);
             return (formatted, "专业词库精确匹配");
         }
 

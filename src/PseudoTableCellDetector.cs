@@ -24,6 +24,7 @@ public sealed class PseudoTableSpatialIndex
 {
     private readonly List<LineSegment2D> _segments;
     private readonly Dictionary<long, List<int>> _buckets = new();
+    private readonly List<int> _longSegmentIndices = new();
     private readonly double _bucketSize;
 
     public PseudoTableSpatialIndex(IReadOnlyList<LineSegment2D> segments, double bucketSize = 0)
@@ -44,10 +45,10 @@ public sealed class PseudoTableSpatialIndex
             var gy0 = ToGridCoord(minY);
             var gy1 = ToGridCoord(maxY);
 
-            // 防止极长图框外框线跨越过多桶造成膨胀：跨桶超过 64 个的超长线按步长稀疏登记或限幅
+            // 跨桶极多的长图框/贯通表格线单独收入 _longSegmentIndices，确保绝不因稀疏采样跳过格子边界
             if ((long)(gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 256)
             {
-                RegisterLongSegment(i, seg);
+                _longSegmentIndices.Add(i);
                 continue;
             }
 
@@ -80,8 +81,9 @@ public sealed class PseudoTableSpatialIndex
             return false;
         }
 
-        var maxHalfWidth = textHeight * 26.0;
-        var maxHalfHeight = textHeight * 6.5;
+        // 检索半径覆盖 42h 最大单元格宽，并合并长贯通线候选
+        var maxHalfWidth = textHeight * 43.0;
+        var maxHalfHeight = textHeight * 10.5;
         var radius = Math.Sqrt((maxHalfWidth * maxHalfWidth) + (maxHalfHeight * maxHalfHeight));
 
         var gx0 = ToGridCoord(centerX - radius);
@@ -101,6 +103,15 @@ public sealed class PseudoTableSpatialIndex
                         candidateIndices.Add(idx);
                     }
                 }
+            }
+        }
+        foreach (var longIdx in _longSegmentIndices)
+        {
+            var ls = _segments[longIdx];
+            if (Math.Max(ls.X1, ls.X2) >= centerX - radius && Math.Min(ls.X1, ls.X2) <= centerX + radius &&
+                Math.Max(ls.Y1, ls.Y2) >= centerY - radius && Math.Min(ls.Y1, ls.Y2) <= centerY + radius)
+            {
+                candidateIndices.Add(longIdx);
             }
         }
 
@@ -130,7 +141,8 @@ public sealed class PseudoTableSpatialIndex
             var du = Math.Abs(u2 - u1);
             var dv = Math.Abs(v2 - v1);
 
-            if (du <= orthoTol && dv >= textHeight * 0.85)
+            // 长贯通表格线按角度容差（tan <= 0.02 ≈ 1.1°）+ 绝对容差综合判定，避免 10m 长表线因 0.05° 微偏被拒
+            if ((du <= orthoTol || (dv > 1e-4 && du / dv <= 0.02)) && dv >= textHeight * 0.85)
             {
                 var u = 0.5 * (u1 + u2);
                 var minV = Math.Min(v1, v2);
@@ -140,7 +152,7 @@ public sealed class PseudoTableSpatialIndex
                     verticalWalls.Add((u, minV, maxV));
                 }
             }
-            else if (dv <= orthoTol && du >= textHeight * 1.1)
+            else if ((dv <= orthoTol || (du > 1e-4 && dv / du <= 0.02)) && du >= textHeight * 1.1)
             {
                 var v = 0.5 * (v1 + v2);
                 var minU = Math.Min(u1, u2);
@@ -236,21 +248,6 @@ public sealed class PseudoTableSpatialIndex
             BottomV: bottomV.Value,
             TopV: topV.Value);
         return true;
-    }
-
-    private void RegisterLongSegment(int index, LineSegment2D seg)
-    {
-        var dx = seg.X2 - seg.X1;
-        var dy = seg.Y2 - seg.Y1;
-        var len = Math.Sqrt((dx * dx) + (dy * dy));
-        var steps = Math.Max(2, Math.Min(512, (int)Math.Ceiling(len / (_bucketSize * 0.75))));
-        for (var s = 0; s <= steps; s++)
-        {
-            var t = (double)s / steps;
-            var x = seg.X1 + (dx * t);
-            var y = seg.Y1 + (dy * t);
-            AddToBucket(PackKey(ToGridCoord(x), ToGridCoord(y)), index);
-        }
     }
 
     private void AddToBucket(long key, int segIndex)

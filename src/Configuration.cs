@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -41,9 +42,18 @@ public sealed class AppSettings
 
         try
         {
-            var raw = File.ReadAllText(SettingsPath);
+            var raw = AtomicFileStore.ReadAllTextWithRetry(SettingsPath);
             var loaded = JsonSerializer.Deserialize<AppSettings>(raw, JsonOptions);
             return loaded ?? CreateDefault();
+        }
+        catch (IOException)
+        {
+            // 瞬态文件锁不备份、不覆写用户 settings.json
+            return CreateDefault();
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return CreateDefault();
         }
         catch (Exception)
         {
@@ -66,18 +76,8 @@ public sealed class AppSettings
     public static void Save(AppSettings settings)
     {
         Directory.CreateDirectory(AppDirectory);
-        var temp = SettingsPath + ".tmp";
         var json = JsonSerializer.Serialize(settings, JsonOptions);
-        File.WriteAllText(temp, json);
-        if (File.Exists(SettingsPath))
-        {
-            File.Copy(temp, SettingsPath, true);
-            File.Delete(temp);
-        }
-        else
-        {
-            File.Move(temp, SettingsPath);
-        }
+        AtomicFileStore.WriteAllTextAtomic(SettingsPath, json, new UTF8Encoding(false));
     }
 
     /// <summary>
@@ -138,6 +138,16 @@ public sealed class AppSettings
         return root.Deserialize<AppSettings>(JsonOptions) ?? current;
     }
 
+    /// <summary>
+    /// 复制一份设置并切换服务协议类型（在线大模型 / 自定义 REST / 纯本地离线 [灰度]），其余配置完整保留。
+    /// </summary>
+    public static AppSettings WithProviderType(AppSettings current, string providerType)
+    {
+        var root = JsonSerializer.SerializeToNode(current, JsonOptions)!.AsObject();
+        root[nameof(Provider)]!.AsObject()[nameof(ProviderSettings.Type)] = ProviderTypes.Normalize(providerType);
+        return root.Deserialize<AppSettings>(JsonOptions) ?? current;
+    }
+
     public static AppSettings CreateDefault() => new()
     {
         Provider = new ProviderSettings
@@ -158,8 +168,10 @@ public sealed class AppSettings
 
 public sealed class ProviderSettings
 {
-    // openai-compatible：/v1/chat/completions 兼容接口；rest：自定义翻译中转接口。
+    // openai-compatible：/v1/chat/completions 兼容接口；rest：自定义翻译中转接口；local-offline：非AI词库翻译 [灰度]。
     public string Type { get; init; } = "openai-compatible";
+    // 记录最近一次使用的 AI 协议类型（openai-compatible / rest），便于从非AI模式切回时不丢失原协议
+    public string LastAiProviderType { get; init; } = "openai-compatible";
     public string Endpoint { get; init; } = "";
     public string Model { get; init; } = "";
     public string ApiKeyEnvironmentVariable { get; init; } = "CAD_TRANSLATE_API_KEY";
@@ -199,9 +211,13 @@ public sealed class TranslationSettings
     public bool IncludeBlockAttributes { get; init; } = true;
     // 免炸块穿透翻译图块定义（BlockTableRecord）内部的普通静态文字（自动跳过外部参照 Xref 与匿名块）
     public bool PenetrateBlockDefinitions { get; init; } = true;
+    // 安全局部克隆图块模式：当穿透块定义时若检测到同一块存在未被选中的其他实例，自动克隆派生块定义仅替换所选实例，杜绝误改全图未选图块
+    public bool ClonePenetratedBlocksLocally { get; init; } = false;
     public bool IncludeDimensions { get; init; } = true;
     // 图签/专有标识保护关键词白名单（逗号或分号分隔，命中则跳过不翻译，如企业英文简称、固定项目代号）
     public string ProtectedKeywords { get; init; } = "";
+    // 纯本地离线模式 [灰度] 遇到词库未完整覆盖的长句时的降级策略：skip-safe（默认安全跳过保原）| preview-draft（草稿弹校对窗）
+    public string OfflineUnmatchedPolicy { get; init; } = OfflineUnmatchedPolicies.SkipSafe;
     public bool ShowProgressWindow { get; init; } = true;
     public bool PreviewBeforeApply { get; init; } = false;
 }

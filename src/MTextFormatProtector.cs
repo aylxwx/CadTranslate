@@ -210,7 +210,7 @@ public static class MTextFormatProtector
         var text = content;
         if (isMText)
         {
-            text = text.Replace(@"\P", "\n").Replace(@"\N", "\n").Replace(@"\~", " ");
+            // 单次正则回调同时处理转义字符 \\、\{、\} 与 \P/\N/\~，避免先把 C:\\Projects 里的 \\P 误当换行符破坏
             text = MTextTokenRegex.Replace(text, match =>
             {
                 return match.Value switch
@@ -218,6 +218,9 @@ public static class MTextFormatProtector
                     @"\\" => "\\",
                     @"\{" => "{",
                     @"\}" => "}",
+                    @"\P" => "\n",
+                    @"\N" => "\n",
+                    @"\~" => " ",
                     _ => string.Empty
                 };
             });
@@ -242,14 +245,29 @@ public static class MTextFormatProtector
 
         if (tokens.Count == 0)
         {
+            if (RuntimeCompatibility.Contains(restored, TokenPrefix, StringComparison.Ordinal))
+            {
+                error = "译文中存在模型幻觉生成的无效格式标记。";
+                return false;
+            }
             return true;
         }
 
-        foreach (var token in tokens.Keys)
+        foreach (var pair in tokens)
         {
-            if (!RuntimeCompatibility.Contains(restored, token, StringComparison.Ordinal))
+            var token = pair.Key;
+            var firstIdx = restored.IndexOf(token, StringComparison.Ordinal);
+            if (firstIdx < 0)
             {
                 error = $"格式标记缺失：{token}";
+                return false;
+            }
+
+            // 含花括号分组的格式占位符绝不允许被大模型重复输出，否则会破坏 MText 花括号平衡
+            if ((pair.Value.IndexOf('{') >= 0 || pair.Value.IndexOf('}') >= 0) &&
+                restored.IndexOf(token, firstIdx + token.Length, StringComparison.Ordinal) >= 0)
+            {
+                error = $"格式分组标记被重复输出：{token}";
                 return false;
             }
         }
@@ -267,8 +285,13 @@ public static class MTextFormatProtector
         return true;
     }
 
+    // 保持断行符、尺寸测量符与可见符号（%%c/%%d/%%p/%%13x）独立成令牌，不与花括号 {} 融合，避免诱发模型重复输出 ±/Ø 或打乱括号配对
     private static bool IsStandaloneControl(string value) =>
-        value is @"\P" or @"\N" or "<>" or @"\~";
+        value is @"\P" or @"\N" or "<>" or @"\~" ||
+        value.Equals("%%c", StringComparison.OrdinalIgnoreCase) ||
+        value.Equals("%%d", StringComparison.OrdinalIgnoreCase) ||
+        value.Equals("%%p", StringComparison.OrdinalIgnoreCase) ||
+        (value.Length == 5 && value.StartsWith("%%13", StringComparison.Ordinal));
 
     private static string CreateUniqueToken(string content, ref int index)
     {

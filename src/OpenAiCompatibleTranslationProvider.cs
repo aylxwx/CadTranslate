@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace CadTranslate;
 
@@ -148,6 +149,24 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
                         throw lastError;
                     }
                     retryable = true;
+                    if (response.StatusCode == (HttpStatusCode)429 && response.Headers.RetryAfter is { } retryAfter)
+                    {
+                        var serverWaitMs = retryAfter.Delta.HasValue
+                            ? (int)Math.Max(500, Math.Min(30000, retryAfter.Delta.Value.TotalMilliseconds))
+                            : retryAfter.Date.HasValue
+                                ? (int)Math.Max(500, Math.Min(30000, (retryAfter.Date.Value - DateTimeOffset.UtcNow).TotalMilliseconds))
+                                : 0;
+                        if (serverWaitMs > 0)
+                        {
+                            attempt++;
+                            if (attempt > settings.Translation.MaxRetries)
+                            {
+                                throw lastError;
+                            }
+                            await Task.Delay(serverWaitMs, cancellationToken).ConfigureAwait(false);
+                            continue;
+                        }
+                    }
                 }
                 else
                 {
@@ -201,7 +220,7 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
                 throw lastError ?? new InvalidOperationException("翻译服务未返回可用结果。");
             }
 
-            var delay = Math.Min(8000, settings.Translation.RetryBaseDelayMs * (1 << attempt));
+            var delay = Math.Min(8000, settings.Translation.RetryBaseDelayMs * (1 << Math.Min(attempt, 10)));
             attempt++;
             await Task.Delay(delay + RuntimeCompatibility.NextRandom(0, 250), cancellationToken).ConfigureAwait(false);
         }
@@ -562,14 +581,21 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
         }
 
         var firstChoice = choices[0];
-        var finishReason = firstChoice.TryGetProperty("finish_reason", out var finish) ? finish.GetString() : "unknown";
-        var message = firstChoice.GetProperty("message");
-        var content = message.TryGetProperty("content", out var contentProperty) ? contentProperty.GetString() : null;
+        var finishReason = firstChoice.TryGetProperty("finish_reason", out var finish) && finish.ValueKind == JsonValueKind.String
+            ? finish.GetString()
+            : "unknown";
+        if (!firstChoice.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object)
+        {
+            throw new InvalidOperationException($"大模型 API 返回的 choice 缺少 message 对象（finish_reason={finishReason}）。");
+        }
+        var content = ExtractMessageText(message);
         if (string.IsNullOrWhiteSpace(content))
         {
             if (string.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase))
             {
-                var hasReasoning = message.TryGetProperty("reasoning_content", out var rc) && !string.IsNullOrWhiteSpace(rc.GetString());
+                var hasReasoning = message.TryGetProperty("reasoning_content", out var rc) &&
+                                   rc.ValueKind == JsonValueKind.String &&
+                                   !string.IsNullOrWhiteSpace(rc.GetString());
                 var detail = hasReasoning
                     ? "推理模型思考过程耗尽了输出上限（finish_reason=length），将自动拆小段落重试。"
                     : "大模型 API 返回的 message.content 为空（finish_reason=length）。";
@@ -588,11 +614,11 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
             }
 
             return results.EnumerateArray().Select(item => new TranslationResultItem(
-                item.TryGetProperty("id", out var id) ? id.GetString() ?? string.Empty : string.Empty,
-                item.TryGetProperty("translatedText", out var text) ? text.GetString() : null,
-                !item.TryGetProperty("status", out var status) || string.Equals(status.GetString(), "success", StringComparison.OrdinalIgnoreCase),
-                item.TryGetProperty("errorCode", out var errorCode) ? errorCode.GetString() : null,
-                item.TryGetProperty("errorMessage", out var errorMessage) ? errorMessage.GetString() : null)).ToArray();
+                ReadJsonStringOrNumber(item, "id") ?? string.Empty,
+                ReadJsonStringOrNumber(item, "translatedText"),
+                !item.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String || string.Equals(status.GetString(), "success", StringComparison.OrdinalIgnoreCase),
+                ReadJsonStringOrNumber(item, "errorCode"),
+                ReadJsonStringOrNumber(item, "errorMessage"))).ToArray();
         }
         catch (JsonException exception)
         {
@@ -604,6 +630,50 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
         }
     }
 
+    private static string? ExtractMessageText(JsonElement message)
+    {
+        if (!message.TryGetProperty("content", out var contentProperty))
+        {
+            return null;
+        }
+        if (contentProperty.ValueKind == JsonValueKind.String)
+        {
+            return contentProperty.GetString();
+        }
+        if (contentProperty.ValueKind == JsonValueKind.Array)
+        {
+            var sb = new StringBuilder();
+            foreach (var part in contentProperty.EnumerateArray())
+            {
+                if (part.ValueKind == JsonValueKind.String)
+                {
+                    sb.Append(part.GetString());
+                }
+                else if (part.ValueKind == JsonValueKind.Object &&
+                         part.TryGetProperty("text", out var textNode) &&
+                         textNode.ValueKind == JsonValueKind.String)
+                {
+                    sb.Append(textNode.GetString());
+                }
+            }
+            return sb.ToString();
+        }
+        return null;
+    }
+
+    internal static string? ReadJsonStringOrNumber(JsonElement obj, string propertyName)
+    {
+        if (!obj.TryGetProperty(propertyName, out var prop)) return null;
+        return prop.ValueKind switch
+        {
+            JsonValueKind.String => prop.GetString(),
+            JsonValueKind.Number => prop.GetRawText(),
+            JsonValueKind.True => "true",
+            JsonValueKind.False => "false",
+            _ => null
+        };
+    }
+
     private static async Task<IReadOnlyList<TranslationResultItem>> ParseResponseAsync(
         HttpResponseMessage response,
         CancellationToken cancellationToken)
@@ -612,9 +682,11 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
         return ParseResponseText(raw);
     }
 
+    private static readonly Regex ThinkBlockRegex = new(@"<think>[\s\S]*?</think>", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
     internal static string ExtractJsonObject(string content)
     {
-        var trimmed = content.Trim();
+        var trimmed = ThinkBlockRegex.Replace(content ?? string.Empty, string.Empty).Trim();
         if (trimmed.StartsWith("```", StringComparison.Ordinal))
         {
             var firstNewLine = trimmed.IndexOf('\n');
@@ -622,6 +694,18 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
             if (firstNewLine >= 0 && lastFence > firstNewLine)
             {
                 trimmed = trimmed.Substring(firstNewLine + 1, lastFence - firstNewLine - 1).Trim();
+            }
+        }
+
+        // 优先定位包含 "results" 的外层平衡 JSON 对象，防止思考残留中的花括号干扰
+        var resultsMarker = trimmed.LastIndexOf("\"results\"", StringComparison.Ordinal);
+        if (resultsMarker > 0)
+        {
+            var openBefore = trimmed.LastIndexOf('{', resultsMarker);
+            var endAfter = trimmed.LastIndexOf('}');
+            if (openBefore >= 0 && endAfter > openBefore)
+            {
+                return trimmed.Substring(openBefore, endAfter - openBefore + 1);
             }
         }
 
@@ -663,7 +747,10 @@ public sealed class OutputLengthExceededException : InvalidOperationException
 public static class TranslationProviderFactory
 {
     public static ITranslationProvider Create(AppSettings settings) =>
-        string.Equals(settings.Provider.Type, "openai-compatible", StringComparison.OrdinalIgnoreCase)
-            ? new OpenAiCompatibleTranslationProvider()
-            : new RestTranslationProvider();
+        ProviderTypes.Normalize(settings.Provider.Type) switch
+        {
+            ProviderTypes.LocalOffline => new LocalOfflineTranslationProvider(),
+            ProviderTypes.OpenAiCompatible => new OpenAiCompatibleTranslationProvider(),
+            _ => new RestTranslationProvider()
+        };
 }
